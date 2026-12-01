@@ -2483,7 +2483,7 @@
 +    QTimer quit_timer;
 +};--- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,1839 @@
+@@ -0,0 +1,1853 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2566,7 +2566,7 @@
 +    {"ie3", "Inazuma Eleven 3", 0x00040000000F7F00ULL, "rom", "ie3_1v1", "000f7f00",
 +     "ina3O_save.dat", "joueurs.tsv", 100},
 +    {"cs", "Inazuma Eleven GO Chrono Stones", 0x0004000000136D00ULL, "rom_cs", "cs_1v1",
-+     "00136d00", "game.ie", "joueurs_cs.tsv", 112},
++     "00136d00", "game.ie", "joueurs_cs.tsv", 336},
 +};
 +
 +constexpr u16 VERSUS_PORT = 24872;
@@ -3551,7 +3551,7 @@
 +constexpr std::size_t CS_CUSTOM_TEAM = 0x1CA60;
 +constexpr std::size_t CS_BLOCK = 0x104;
 +constexpr int CS_SLOTS = 336;
-+constexpr int CS_MAX_PLAYERS = 112;
++constexpr int CS_MAX_PLAYERS = 336; // finished save: 16 + 20 reserve pages
 +
 +constexpr u16 CS_ODD_PRIMES[256] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997, 1009, 1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051, 1061, 1063, 1069, 1087, 1091, 1093, 1097, 1103, 1109, 1117, 1123, 1129, 1151, 1153, 1163, 1171, 1181, 1187, 1193, 1201, 1213, 1217, 1223, 1229, 1231, 1237, 1249, 1259, 1277, 1279, 1283, 1289, 1291, 1297, 1301, 1303, 1307, 1319, 1321, 1327, 1361, 1367, 1373, 1381, 1399, 1409, 1423, 1427, 1429, 1433, 1439, 1447, 1451, 1453, 1459, 1471, 1481, 1483, 1487, 1489, 1493, 1499, 1511, 1523, 1531, 1543, 1549, 1553, 1559, 1567, 1571, 1579, 1583, 1597, 1601, 1607, 1609, 1613, 1619, 1621};
 +
@@ -3624,11 +3624,15 @@
 +    return idx;
 +}
 +
-+std::map<s32, std::vector<u8>> CsBlocks(const std::vector<u8>& d, std::size_t count) {
++std::map<s32, std::vector<u8>> CsBlocks(const std::vector<u8>& d, std::size_t /*count*/) {
++    // A played save can have empty slots between blocks: scan all of them
 +    std::map<s32, std::vector<u8>> blocks;
-+    for (std::size_t i = 0; i < count && i < static_cast<std::size_t>(CS_SLOTS); ++i) {
++    for (std::size_t i = 0; i < static_cast<std::size_t>(CS_SLOTS); ++i) {
 +        const std::size_t o = CS_PLAYER_DATA + i * CS_BLOCK;
-+        blocks[static_cast<s32>(Rd32(d, o))] = std::vector<u8>(d.begin() + o, d.begin() + o + CS_BLOCK);
++        const s32 v = static_cast<s32>(Rd32(d, o));
++        if (v != 0) {
++            blocks[v] = std::vector<u8>(d.begin() + o, d.begin() + o + CS_BLOCK);
++        }
 +    }
 +    return blocks;
 +}
@@ -3658,19 +3662,18 @@
 +            by_id.emplace(Rd32(it->second, 4), std::make_pair(i, it->second));
 +        }
 +    }
-+    std::set<s32> used;
-+    s32 last = 0;
++    // Index = (recruit counter << 16) | reserve slot. The game drops a player whose slot (low 12
++    // bits) is not below the roster capacity (112 in chapter 1, 336 in a finished game), so new
++    // players take the free slots of the kept ones.
++    std::set<u32> hi_used, slots_used;
 +    for (u32 id : chosen) {
 +        if (const auto it = by_id.find(id); it != by_id.end()) {
-+            used.insert(it->second.first);
-+            last = std::max(last, it->second.first);
++            hi_used.insert((static_cast<u32>(it->second.first) >> 16) & 0xFFFF);
++            slots_used.insert(static_cast<u32>(it->second.first) & 0xFFF);
 +        }
 +    }
-+    auto next_index = [](s32 v) {
-+        const u32 lo = ((static_cast<u32>(v) & 0xFFFF) + 1) & 0xFFFF;
-+        const u32 hi = (((static_cast<u32>(v) >> 16) & 0xFFFF) + 1) & 0xFFFF;
-+        return static_cast<s32>((hi << 16) | lo);
-+    };
++    u32 hi = hi_used.empty() ? 1 : *hi_used.rbegin() + 1;
++    u32 free_slot = 0;
 +    std::vector<s32> order;
 +    std::map<s32, std::vector<u8>> out_blocks;
 +    for (u32 id : chosen) {
@@ -3680,12 +3683,18 @@
 +            continue;
 +        }
 +        const VersusPlayer& p = table.at(id);
-+        s32 v = next_index(last);
-+        while (used.count(v) || v == 0) {
-+            v = next_index(v);
++        while (hi_used.count(hi)) {
++            ++hi;
 +        }
-+        used.insert(v);
-+        last = v;
++        while (slots_used.count(free_slot)) {
++            ++free_slot;
++        }
++        if (free_slot >= static_cast<u32>(CS_SLOTS)) {
++            break; // no free slot left
++        }
++        hi_used.insert(hi);
++        slots_used.insert(free_slot);
++        const s32 v = static_cast<s32>(((hi & 0xFFFF) << 16) | free_slot);
 +        std::vector<u8> b(CS_BLOCK, 0);
 +        Wr32(b, 0x00, static_cast<u32>(v));
 +        Wr32(b, 0x04, id);
@@ -4081,7 +4090,12 @@
 +    const auto save = ToFsPath(data_dir + "00000001/" + g.main_save);
 +    std::error_code ec;
 +    const bool ie3 = GameIndex() == 0;
-+    if (std::filesystem::exists(save, ec) && !(ie3 && IsOldVersusSave(save))) {
++    // Chrono Stones 1v1 saves made by v7 were a chapter 1 save: replaced by the finished one
++    auto old_cs = [&] {
++        const auto d = CsXor(ReadFileBytes(save));
++        return CsValid(d) && d[0x10FC] < 10;
++    };
++    if (std::filesystem::exists(save, ec) && !(ie3 ? IsOldVersusSave(save) : old_cs())) {
 +        if (ie3 && RepairVersusSave(save)) {
 +            LOG_INFO(Network, "Versus: repaired the 1v1 save (added players were locked in the party)");
 +        }
