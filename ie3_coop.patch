@@ -438,7 +438,7 @@
      MultiplayerState* multiplayer_state = nullptr;
 +    CoopController* coop = nullptr;
  
-     LedWidget* notification_led = nullptr;--- /dev/null	2026-12-01 16:15:25.000000000 +0100
+     LedWidget* notification_led = nullptr;--- /dev/null	2026-12-01 16:47:01.000000000 +0100
 +++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.h	2026-12-01 13:01:37.535263900 +0100
 @@ -0,0 +1,270 @@
 +// IE3 Coop: lockstep input netplay for Azahar.
@@ -710,7 +710,7 @@
 +    Saved* saved = nullptr;
 +};
 +
-+} // namespace Core--- /dev/null	2026-12-01 16:15:26.000000000 +0100
++} // namespace Core--- /dev/null	2026-12-01 16:47:01.000000000 +0100
 +++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.cpp	2026-12-01 13:05:37.929013600 +0100
 @@ -0,0 +1,1567 @@
 +// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
@@ -2280,7 +2280,7 @@
 +}
 +
 +} // namespace Core
---- /dev/null	2026-12-01 16:15:26.000000000 +0100
+--- /dev/null	2026-12-01 16:47:02.000000000 +0100
 +++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.h	2026-12-01 16:12:54.266345400 +0100
 @@ -0,0 +1,119 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
@@ -2401,9 +2401,9 @@
 +
 +    AutoOptions auto_options;
 +    QTimer quit_timer;
-+};--- /dev/null	2026-12-01 16:15:26.000000000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.cpp	2026-12-01 16:13:03.423757600 +0100
-@@ -0,0 +1,964 @@
++};--- /dev/null	2026-12-01 16:47:02.000000000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.cpp	2026-12-01 16:45:24.556559200 +0100
+@@ -0,0 +1,983 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -3110,8 +3110,27 @@
 +        error = tr("Tu es déjà dans un salon (menu Multiplayer > Leave Room).");
 +        return false;
 +    }
-+    const std::string name = nick.trimmed().isEmpty() ? std::string("Joueur")
-+                                                       : nick.trimmed().toStdString();
++    // Azahar rooms only accept 4-20 characters among [ a-zA-Z0-9._-], all different:
++    // keep what is allowed and add a random suffix so both players never collide.
++    std::string base;
++    for (const QChar c : nick.normalized(QString::NormalizationForm_KD)) {
++        const char16_t u = c.unicode();
++        if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') ||
++            u == '.' || u == '_' || u == '-' || u == ' ') {
++            base.push_back(static_cast<char>(u));
++        }
++    }
++    while (!base.empty() && base.front() == ' ') {
++        base.erase(base.begin());
++    }
++    if (base.empty()) {
++        base = "Joueur";
++    }
++    if (base.size() > 14) {
++        base.resize(14);
++    }
++    std::random_device nick_rd;
++    const std::string name = fmt::format("{}-{:04}", base, nick_rd() % 10000);
 +    if (host) {
 +        if (room->GetState() == Network::Room::State::Open) {
 +            room->Destroy();
