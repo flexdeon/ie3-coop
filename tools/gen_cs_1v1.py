@@ -12,6 +12,8 @@ players = {}
 for m in re.finditer(r'\{0x([0-9A-Fa-f]{8}), new Player\("((?:[^"\\]|\\.)*)", Position\.(\w+)\(\), Element\.(\w+)\(\), Gender\.(\w+)\(\), new List<UInt32>\(\)\{([^}]*)\}, new List<int>\(\)\{([^}]*)\}, (\d+)\)\}', pl):
     pid = int(m.group(1), 16)
     if pid == 0: continue
+    if 'mix' in m.group(2).lower():
+        continue  # Miximax forms are not real players: no model, portrait or stamina in game
     moves = [int(x, 16) for x in re.findall(r'0x([0-9A-Fa-f]+)', m.group(6))]
     stats = [int(x) for x in re.findall(r'-?\d+', m.group(7))]
     players[pid] = dict(name=m.group(2), pos=m.group(3), moves=moves, stats=stats, freedom=int(m.group(8)))
