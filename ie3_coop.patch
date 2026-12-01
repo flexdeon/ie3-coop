@@ -1,15 +1,17 @@
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
-@@ -481,6 +481,8 @@
+@@ -481,6 +481,10 @@
      memory.cpp
      memory.h
      movie.cpp
++    ie3_two_touch.cpp
++    ie3_two_touch.h
 +    netplay.cpp
 +    netplay.h
      movie.h
      nus_download.cpp
      nus_download.h
-@@ -512,7 +514,7 @@
+@@ -512,7 +516,7 @@
  create_target_directory_groups(citra_core)
  
  target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core input_common)
@@ -80,15 +82,16 @@
  #include <boost/serialization/array.hpp>
  #include <boost/serialization/shared_ptr.hpp>
  #include <boost/serialization/unique_ptr.hpp>
-@@ -24,6 +25,7 @@
+@@ -24,6 +25,8 @@
  #include "core/hle/service/ir/ir_user.h"
  #include "core/hle/service/service.h"
  #include "core/movie.h"
++#include "core/ie3_two_touch.h"
 +#include "core/netplay.h"
  
  SERVICE_CONSTRUCT_IMPL(Service::HID::Module)
  SERIALIZE_EXPORT_IMPL(Service::HID::Module)
-@@ -249,6 +251,50 @@
+@@ -249,6 +252,55 @@
          circle_pad_old_y.erase(circle_pad_old_y.begin());
          circle_pad_old_y.push_back(circle_pad_new_y);
  
@@ -134,12 +137,17 @@
 +            coop_hash ^= system.CoreTiming().GetTicks() * 31;
 +            coop_hash ^= static_cast<u64>(coop_in.buttons) << 7;
 +            coop.MixStateHash(coop_hash);
++            Core::NetplayInput coop_p1, coop_p2;
++            coop.GetPlayerInputs(coop_p1, coop_p2);
++            Core::IE3TwoTouch::Update(system, true, &coop_p1, &coop_p2);
++        } else {
++            Core::IE3TwoTouch::Update(system, false, nullptr, nullptr);
 +        }
 +
          system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
  
          const DirectionState direction = GetStickDirectionState(circle_pad_x, circle_pad_y);
-@@ -290,20 +336,26 @@
+@@ -290,20 +342,26 @@
          // Get the current touch entry
          TouchDataEntry& touch_entry = mem->touch.entries[mem->touch.index];
          bool pressed = false;
@@ -180,7 +188,7 @@
          }
          touch_entry.valid.Assign(pressed ? 1 : 0);
  
-@@ -373,6 +425,12 @@
+@@ -373,6 +431,12 @@
          accelerometer_entry.z = static_cast<s16>(accel.z);
      }
  
@@ -193,7 +201,7 @@
      system.Movie().HandleAccelerometerStatus(accelerometer_entry);
  
      // Make up "raw" entry
-@@ -422,6 +480,12 @@
+@@ -422,6 +486,12 @@
          gyroscope_entry.z = static_cast<s16>(gyro.z);
      }
  
@@ -444,7 +452,7 @@
  
      LedWidget* notification_led = nullptr;--- a/src/core/netplay.h
 +++ b/src/core/netplay.h
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,277 @@
 +// IE3 Coop: lockstep input netplay for Azahar.
 +// Both peers run the same title from the same save data and the same forced
 +// deterministic settings, and exchange their inputs for every HID pad update.
@@ -614,6 +622,11 @@
 +    void ExchangeInput(NetplayInput& io);
 +    /// Called after ExchangeInput with values describing the emulated state at that point.
 +    void MixStateHash(u64 value);
++    /// Emulation thread, after ExchangeInput: the raw inputs of player 1 (host) and player 2.
++    void GetPlayerInputs(NetplayInput& p1, NetplayInput& p2) const {
++        p1 = raw_p1;
++        p2 = raw_p2;
++    }
 +
 +    /// True while lockstep runs: the core uses it to make console data generation deterministic.
 +    static bool DeterministicMode() {
@@ -621,6 +634,8 @@
 +    }
 +
 +private:
++    NetplayInput raw_p1{};
++    NetplayInput raw_p2{};
 +    Netplay();
 +    ~Netplay();
 +
@@ -716,7 +731,7 @@
 +
 +} // namespace Core--- a/src/core/netplay.cpp
 +++ b/src/core/netplay.cpp
-@@ -0,0 +1,1567 @@
+@@ -0,0 +1,1569 @@
 +// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
 +
 +#include <algorithm>
@@ -2180,6 +2195,8 @@
 +    }
 +
 +    const bool host = role.load() == Role::Host;
++    raw_p1 = host ? mine : theirs;
++    raw_p2 = host ? theirs : mine;
 +    const NetplayInput merged = host ? MergeInputs(mine, theirs) : MergeInputs(theirs, mine);
 +    io = merged;
 +    frame_counter = frame + 1;
@@ -3840,3 +3857,109 @@
 +    box->setModal(false);
 +    box->show();
 +}
+--- a/src/core/ie3_two_touch.h
++++ b/src/core/ie3_two_touch.h
+@@ -0,0 +1,14 @@
++// IE3 Coop: two simultaneous touch points in Inazuma Eleven 3 matches.
++#pragma once
++
++namespace Core {
++class System;
++struct NetplayInput;
++
++namespace IE3TwoTouch {
++/// Called for every HID pad update. When enabled (coop lockstep), the match touch controller of
++/// the game is run once per player, each with its own touch point and gesture state.
++/// When disabled, the game uses its normal single touch path.
++void Update(System& system, bool enabled, const NetplayInput* p1, const NetplayInput* p2);
++} // namespace IE3TwoTouch
++} // namespace Core--- a/src/core/ie3_two_touch.cpp
++++ b/src/core/ie3_two_touch.cpp
+@@ -0,0 +1,87 @@
++// IE3 Coop: two simultaneous touch points in Inazuma Eleven 3 matches.
++//
++// The match touch controller of the game (ina_main3ogre.cro, method at 0x9E49EC once the module
++// is mapped) receives one DS-style TPData {x, y, touch, validity} per frame and keeps its gesture
++// state (pressed, dragging, gesture kind, selected player, last points) in its object at
++// +0x29..+0x4B. A small ARM routine placed in the unused tail of the module's text segment
++// replaces the entry of that method: when enabled, it runs the original method twice per frame,
++// once per player, swapping a separate gesture state in and out for each one.
++// Data block at DATA: +0 enable, +4 TPData P1, +0xC TPData P2, +0x14 owner object,
++// +0x18 gesture state P1, +0x40 gesture state P2.
++
++#include <array>
++#include "core/core.h"
++#include "core/hle/kernel/kernel.h"
++#include "core/hle/kernel/process.h"
++#include "core/ie3_two_touch.h"
++#include "core/memory.h"
++#include "core/netplay.h"
++
++namespace Core::IE3TwoTouch {
++namespace {
++constexpr u64 IE3_EU_PROGRAM_ID = 0x00040000000F7F00ULL;
++constexpr VAddr HOOK = 0x009E49EC;
++constexpr VAddr TRAMP = 0x00BBF480;
++constexpr VAddr DATA = 0x00BBF800;
++constexpr u32 DATA_SIZE = 0x68;
++constexpr u32 HOOK_INSN = 0xEA076AA3; // b TRAMP
++constexpr std::array<u32, 4> ORIGINAL = {0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5D00028};
++constexpr u8 TRAMP_CODE[] = {0xA8, 0xC0, 0x9F, 0xE5, 0x00, 0xC0, 0x9C, 0xE5, 0x00, 0x00, 0x5C, 0xE3, 0x1F, 0x00, 0x00, 0x0A, 0xF0, 0x41, 0x2D, 0xE9, 0x00, 0x40, 0xA0, 0xE1, 0x90, 0x50, 0x9F, 0xE5, 0x14, 0x60, 0x95, 0xE5, 0x04, 0x00, 0x56, 0xE1, 0x06, 0x00, 0x00, 0x0A, 0x14, 0x40, 0x85, 0xE5, 0x18, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x17, 0x00, 0x00, 0xEB, 0x40, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x14, 0x00, 0x00, 0xEB, 0x29, 0x00, 0x84, 0xE2, 0x18, 0x10, 0x85, 0xE2, 0x11, 0x00, 0x00, 0xEB, 0x04, 0x00, 0xA0, 0xE1, 0x04, 0x10, 0x85, 0xE2, 0x0C, 0x00, 0x00, 0xEB, 0x18, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x0B, 0x00, 0x00, 0xEB, 0x29, 0x00, 0x84, 0xE2, 0x40, 0x10, 0x85, 0xE2, 0x08, 0x00, 0x00, 0xEB, 0x04, 0x00, 0xA0, 0xE1, 0x0C, 0x10, 0x85, 0xE2, 0x03, 0x00, 0x00, 0xEB, 0x40, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x02, 0x00, 0x00, 0xEB, 0xF0, 0x81, 0xBD, 0xE8, 0xF0, 0x41, 0x2D, 0xE9, 0x35, 0x95, 0xF8, 0xEA, 0x23, 0x20, 0xA0, 0xE3, 0x01, 0x30, 0xD1, 0xE4, 0x01, 0x30, 0xC0, 0xE4, 0x01, 0x20, 0x52, 0xE2, 0xFB, 0xFF, 0xFF, 0x1A, 0x1E, 0xFF, 0x2F, 0xE1, 0x00, 0xF8, 0xBB, 0x00};
++
++void WriteTouch(Memory::MemorySystem& mem, const Kernel::Process& process, VAddr addr,
++                const NetplayInput* p) {
++    const bool pressed = p && p->touch;
++    // 3DS bottom screen (320x240) to the DS touch screen of the game (256x192)
++    mem.Write16(process, addr, pressed ? static_cast<u16>(p->touch_x * 4 / 5) : 0);
++    mem.Write16(process, addr + 2, pressed ? static_cast<u16>(p->touch_y * 4 / 5) : 0);
++    mem.Write16(process, addr + 4, pressed ? 1 : 0);
++    mem.Write16(process, addr + 6, 0);
++}
++} // namespace
++
++void Update(System& system, bool enabled, const NetplayInput* p1, const NetplayInput* p2) {
++    auto process = system.Kernel().GetCurrentProcess();
++    if (!process || !process->codeset || process->codeset->program_id != IE3_EU_PROGRAM_ID) {
++        return;
++    }
++    auto& mem = system.Memory();
++    if (!mem.IsValidVirtualAddress(*process, HOOK) || !mem.IsValidVirtualAddress(*process, TRAMP) ||
++        !mem.IsValidVirtualAddress(*process, DATA + DATA_SIZE)) {
++        return; // the match module is not mapped
++    }
++    const u32 first = mem.Read32(*process, HOOK);
++    if (first != HOOK_INSN) {
++        if (!enabled) {
++            return;
++        }
++        for (std::size_t i = 0; i < ORIGINAL.size(); ++i) {
++            if (mem.Read32(*process, HOOK + static_cast<VAddr>(i * 4)) != ORIGINAL[i]) {
++                return; // not the expected game code
++            }
++        }
++        for (VAddr a = TRAMP; a < DATA + DATA_SIZE; a += 4) {
++            if (mem.Read32(*process, a) != 0) {
++                return; // the space is not free
++            }
++        }
++        mem.WriteBlock(*process, TRAMP, TRAMP_CODE, sizeof(TRAMP_CODE));
++        mem.Write32(*process, HOOK, HOOK_INSN);
++        system.InvalidateCacheRange(TRAMP, sizeof(TRAMP_CODE));
++        system.InvalidateCacheRange(HOOK, 4);
++    }
++    const u32 flag = mem.Read32(*process, DATA);
++    if (!enabled) {
++        if (flag != 0) {
++            mem.Write32(*process, DATA, 0);
++        }
++        return;
++    }
++    if (flag == 0) {
++        mem.Write32(*process, DATA + 0x14, 0); // fresh gesture states
++        mem.Write32(*process, DATA, 1);
++    }
++    WriteTouch(mem, *process, DATA + 0x04, p1);
++    WriteTouch(mem, *process, DATA + 0x0C, p2);
++}
++
++} // namespace Core::IE3TwoTouch
