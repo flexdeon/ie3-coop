@@ -1,5 +1,5 @@
---- a/src/core/CMakeLists.txt	2026-11-29 19:50:54.405852600 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/CMakeLists.txt	2026-12-01 11:04:19.651853900 +0100
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
 @@ -481,6 +481,8 @@
      memory.cpp
      memory.h
@@ -17,8 +17,8 @@
 +target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib enet)
  target_link_libraries(citra_core PUBLIC dds-ktx PRIVATE cryptopp fmt lodepng open_source_archives)
  
- if (ENABLE_WEB_SERVICE)--- a/src/core/core.cpp	2026-11-29 19:50:54.408752400 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/core.cpp	2026-12-01 12:06:04.984135900 +0100
+ if (ENABLE_WEB_SERVICE)--- a/src/core/core.cpp
++++ b/src/core/core.cpp
 @@ -28,6 +28,7 @@
  #endif
  #include "core/cheats/cheats.h"
@@ -40,8 +40,8 @@
 +
      if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
          !kernel->AreAsyncOperationsPending()) {
-         const u32 slot = save_state_slot;--- a/src/core/rpc/udp_server.cpp	2026-11-29 19:50:54.426661000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/rpc/udp_server.cpp	2026-12-01 15:01:15.606978200 +0100
+         const u32 slot = save_state_slot;--- a/src/core/rpc/udp_server.cpp
++++ b/src/core/rpc/udp_server.cpp
 @@ -9,14 +9,27 @@
  #include "core/rpc/packet.h"
  #include "core/rpc/udp_server.h"
@@ -70,8 +70,8 @@
 +        : socket(io_context, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), RpcPort())),
            new_request_callback(std::move(new_request_callback)) {
  
-         EnsureBufferSize<boost::asio::socket_base::send_buffer_size>(MAX_PACKET_SIZE * 2);--- a/src/core/hle/service/hid/hid.cpp	2026-11-29 19:50:54.420547500 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/hle/service/hid/hid.cpp	2026-12-01 11:04:05.175719000 +0100
+         EnsureBufferSize<boost::asio::socket_base::send_buffer_size>(MAX_PACKET_SIZE * 2);--- a/src/core/hle/service/hid/hid.cpp
++++ b/src/core/hle/service/hid/hid.cpp
 @@ -5,6 +5,7 @@
  #include <algorithm>
  #include <cmath>
@@ -205,8 +205,8 @@
 +
      system.Movie().HandleGyroscopeStatus(gyroscope_entry);
  
-     // Make up "raw" entry--- a/src/core/hle/service/ir/ir_rst.cpp	2026-11-29 19:50:54.421531000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/hle/service/ir/ir_rst.cpp	2026-12-01 11:04:18.726585000 +0100
+     // Make up "raw" entry--- a/src/core/hle/service/ir/ir_rst.cpp
++++ b/src/core/hle/service/ir/ir_rst.cpp
 @@ -14,6 +14,7 @@
  #include "core/hle/service/hid/hid.h"
  #include "core/hle/service/ir/ir_rst.h"
@@ -228,8 +228,8 @@
 +
          system.Movie().HandleIrRst(state, c_stick_x, c_stick_y);
  
-         if (!raw_c_stick) {--- a/src/core/hle/service/cfg/cfg.cpp	2026-11-29 19:50:54.418499500 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/hle/service/cfg/cfg.cpp	2026-12-01 11:04:19.246284500 +0100
+         if (!raw_c_stick) {--- a/src/core/hle/service/cfg/cfg.cpp
++++ b/src/core/hle/service/cfg/cfg.cpp
 @@ -18,6 +18,7 @@
  #include "common/string_util.h"
  #include "common/swap.h"
@@ -250,8 +250,8 @@
 +                              (coop_seed & 0x3FFFFFFFF) | (static_cast<u64>(coop_random) << 48));
 +    }
      CryptoPP::AutoSeededRandomPool rng;
-     const u32 random_number = rng.GenerateWord32(0, 0xFFFF);--- a/src/citra_qt/CMakeLists.txt	2026-11-29 19:50:54.395370200 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/citra_qt/CMakeLists.txt	2026-12-01 11:06:25.640068700 +0100
+     const u32 random_number = rng.GenerateWord32(0, 0xFFFF);--- a/src/citra_qt/CMakeLists.txt
++++ b/src/citra_qt/CMakeLists.txt
 @@ -146,6 +146,8 @@
      movie/movie_record_dialog.cpp
      movie/movie_record_dialog.h
@@ -260,8 +260,8 @@
 +    coop/coop.h
      multiplayer/chat_room.cpp
      multiplayer/chat_room.h
-     multiplayer/chat_room.ui--- a/src/citra_qt/citra_qt.cpp	2026-11-29 19:50:54.396242000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/citra_qt/citra_qt.cpp	2026-12-01 15:02:19.232316100 +0100
+     multiplayer/chat_room.ui--- a/src/citra_qt/citra_qt.cpp
++++ b/src/citra_qt/citra_qt.cpp
 @@ -47,6 +47,7 @@
  #include "citra_qt/camera/still_image_camera.h"
  #include "citra_qt/citra_qt.h"
@@ -278,7 +278,7 @@
      std::optional<bool> fullscreen_override;
      for (int i = 1; i < args.size(); ++i) {
          // Preserves drag/drop functionality
-@@ -400,6 +402,62 @@
+@@ -400,6 +402,66 @@
              continue;
          }
  
@@ -306,6 +306,10 @@
 +        }
 +        if (args[i] == QStringLiteral("--coop-delay") && i + 1 < args.size()) {
 +            coop_auto.delay_ms = args[++i].toInt();
++            continue;
++        }
++        if (args[i] == QStringLiteral("--vs-roster") && i + 1 < args.size()) {
++            coop_auto.roster = args[++i];
 +            continue;
 +        }
 +        if (args[i] == QStringLiteral("--vs-host")) {
@@ -341,7 +345,7 @@
          // Launch game at path
          if (i == args.size() - 1 && !args[i].startsWith(QChar::fromLatin1('-'))) {
              game_path = args[i];
-@@ -468,6 +526,17 @@
+@@ -468,6 +530,17 @@
      ConnectMenuEvents();
      ConnectWidgetEvents();
  
@@ -359,7 +363,7 @@
      LOG_INFO(Frontend, "Azahar Version: {} | {}-{}", Common::g_build_fullname, Common::g_scm_branch,
               Common::g_scm_desc);
      std::string build_variant = Common::g_build_variant;
-@@ -555,7 +624,9 @@
+@@ -555,7 +628,9 @@
      physical_devices = GetVulkanPhysicalDevices();
  #endif
  
@@ -370,7 +374,7 @@
          BootGame(game_path);
      }
  }
-@@ -1652,9 +1723,13 @@
+@@ -1652,9 +1727,13 @@
      game_list->SaveInterfaceLayout();
      config->Save();
  
@@ -384,7 +388,7 @@
          return;
      }
  
-@@ -1743,6 +1818,11 @@
+@@ -1743,6 +1822,11 @@
          return;
      }
  
@@ -396,7 +400,7 @@
      if (ui->action_Fullscreen->isChecked()) {
          HideFullscreen();
      }
-@@ -3100,6 +3180,14 @@
+@@ -3100,6 +3184,14 @@
          return;
      }
  
@@ -411,7 +415,7 @@
      QAction* action = qobject_cast<QAction*>(sender());
      ASSERT(action);
  
-@@ -3117,6 +3205,11 @@
+@@ -3117,6 +3209,11 @@
  }
  
  void GMainWindow::OnConfigure() {
@@ -422,8 +426,8 @@
 +    }
      game_list->SetDirectoryWatcherEnabled(false);
      Settings::SetConfiguringGlobal(true);
-     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,--- a/src/citra_qt/citra_qt.h	2026-11-29 19:50:54.396242000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/citra_qt/citra_qt.h	2026-12-01 11:06:25.992582000 +0100
+     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,--- a/src/citra_qt/citra_qt.h
++++ b/src/citra_qt/citra_qt.h
 @@ -32,6 +32,7 @@
  #include <filesystem>
  
@@ -438,8 +442,8 @@
      MultiplayerState* multiplayer_state = nullptr;
 +    CoopController* coop = nullptr;
  
-     LedWidget* notification_led = nullptr;--- /dev/null	2026-12-01 17:03:26.000000000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.h	2026-12-01 13:01:37.535263900 +0100
+     LedWidget* notification_led = nullptr;--- a/src/core/netplay.h
++++ b/src/core/netplay.h
 @@ -0,0 +1,270 @@
 +// IE3 Coop: lockstep input netplay for Azahar.
 +// Both peers run the same title from the same save data and the same forced
@@ -710,8 +714,8 @@
 +    Saved* saved = nullptr;
 +};
 +
-+} // namespace Core--- /dev/null	2026-12-01 17:03:27.000000000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.cpp	2026-12-01 13:05:37.929013600 +0100
++} // namespace Core--- a/src/core/netplay.cpp
++++ b/src/core/netplay.cpp
 @@ -0,0 +1,1567 @@
 +// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
 +
@@ -2280,14 +2284,15 @@
 +}
 +
 +} // namespace Core
---- /dev/null	2026-12-01 17:03:27.000000000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.h	2026-12-01 16:12:54.266345400 +0100
-@@ -0,0 +1,119 @@
+--- a/src/citra_qt/coop/coop.h
++++ b/src/citra_qt/coop/coop.h
+@@ -0,0 +1,128 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#pragma once
 +
 +#include <functional>
++#include <set>
 +#include <QObject>
 +#include <QString>
 +#include <QTimer>
@@ -2321,6 +2326,7 @@
 +        bool test_modes = false;
 +        bool versus_host = false;
 +        bool versus_join = false;
++        QString roster; // --vs-roster id,id,... (tests)
 +    };
 +
 +    CoopController(QMainWindow* window, Core::System& system,
@@ -2379,6 +2385,13 @@
 +    bool PrepareVersusStorage(std::string& dir, QString& error);
 +    void BootVersus();
 +    void OnVersusReset();
++    void OnVersusPickPlayers();
++
++public:
++    /// Writes the chosen players (game ids) into the 1v1 save; returns how many, 0 on error.
++    int ApplyVersusRoster(const std::set<u16>& picked, QString& error);
++
++private:
 +    QMainWindow* window;
 +    Core::System& system;
 +    std::function<bool()> is_running;
@@ -2401,9 +2414,9 @@
 +
 +    AutoOptions auto_options;
 +    QTimer quit_timer;
-+};--- /dev/null	2026-12-01 17:03:27.000000000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.cpp	2026-12-01 17:01:45.905269700 +0100
-@@ -0,0 +1,1033 @@
++};--- a/src/citra_qt/coop/coop.cpp
++++ b/src/citra_qt/coop/coop.cpp
+@@ -0,0 +1,1423 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2419,7 +2432,12 @@
 +#include <iterator>
 +#include <filesystem>
 +#include <fstream>
++#include <map>
 +#include <random>
++#include <set>
++#include <vector>
++#include <QFile>
++#include <QSignalBlocker>
 +#include <boost/crc.hpp>
 +#include <sstream>
 +#include <QApplication>
@@ -2435,6 +2453,8 @@
 +#include <QHBoxLayout>
 +#include <QLabel>
 +#include <QLineEdit>
++#include <QListWidget>
++#include <QListWidgetItem>
 +#include <QMainWindow>
 +#include <QMenu>
 +#include <QMenuBar>
@@ -2546,7 +2566,9 @@
 +    QAction* vs_host = menu->addAction(tr("Match 1v1 (chacun son équipe) : créer le salon..."));
 +    QAction* vs_join = menu->addAction(tr("Match 1v1 (chacun son équipe) : rejoindre..."));
 +    QAction* vs_leave = menu->addAction(tr("Match 1v1 : quitter le salon"));
++    QAction* vs_pick = menu->addAction(tr("Match 1v1 : choisir mes 100 joueurs..."));
 +    QAction* vs_reset = menu->addAction(tr("Match 1v1 : remettre la sauvegarde 1v1 à zéro"));
++    connect(vs_pick, &QAction::triggered, this, &CoopController::OnVersusPickPlayers);
 +    connect(vs_host, &QAction::triggered, this, &CoopController::OnVersusHost);
 +    connect(vs_join, &QAction::triggered, this, &CoopController::OnVersusJoin);
 +    connect(vs_leave, &QAction::triggered, this, &CoopController::OnVersusLeave);
@@ -2564,7 +2586,7 @@
 +    connect(free_mode, &QAction::triggered, this, &CoopController::OnFreeMode);
 +    connect(leave, &QAction::triggered, this, &CoopController::OnLeave);
 +    connect(menu, &QMenu::aboutToShow, this,
-+            [this, host, join, leave, sync, free_mode, vs_host, vs_join, vs_leave, vs_reset] {
++            [this, host, join, leave, sync, free_mode, vs_host, vs_join, vs_leave, vs_reset, vs_pick] {
 +        auto& np = Core::Netplay::Instance();
 +        const bool active = IsSessionActive();
 +        const bool versus = VersusActive();
@@ -2572,6 +2594,7 @@
 +        vs_join->setEnabled(!active && !versus);
 +        vs_leave->setEnabled(versus || versus_storage);
 +        vs_reset->setEnabled(!versus_storage);
++        vs_pick->setEnabled(!versus_storage && !VersusActive());
 +        const bool playing = in_game && np.IsConnected();
 +        host->setEnabled(!active && !versus);
 +        join->setEnabled(!active && !versus);
@@ -2852,6 +2875,16 @@
 +}
 +
 +void CoopController::AutoStart(const AutoOptions& options, const QString& rom) {
++    if (!options.roster.isEmpty()) {
++        std::set<u16> picked;
++        for (const QString& s : options.roster.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
++            picked.insert(static_cast<u16>(s.trimmed().toUInt()));
++        }
++        QString roster_error;
++        const int n = ApplyVersusRoster(picked, roster_error);
++        LOG_INFO(Network, "Versus roster test: {} players written {}", n,
++                 roster_error.toStdString());
++    }
 +    auto_options = options;
 +    if (options.versus_host || options.versus_join) {
 +        QString err;
@@ -3199,6 +3232,376 @@
 +}
 +} // namespace
 +
++namespace {
++std::vector<u8> ReadFileBytes(const std::filesystem::path& path) {
++    std::ifstream in(path, std::ios::binary);
++    if (!in) {
++        return {};
++    }
++    return std::vector<u8>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++}
++
++// 1v1 saves made before v4 were an early story save (chapter 1): replaced by the finished one.
++bool IsOldVersusSave(const std::filesystem::path& path) {
++    const auto d = ReadFileBytes(path);
++    return d.size() >= 0x10000 && std::memcmp(d.data() + 4, "INAZUMA_ELEVEN3", 15) == 0 &&
++           d[0x54] < 11;
++}
++
++void FixVersusChecksums(std::vector<u8>& d) {
++    auto crc = [&](std::size_t start, std::size_t len) {
++        boost::crc_32_type c;
++        c.process_bytes(d.data() + start, len);
++        return static_cast<u32>(c.checksum());
++    };
++    auto put = [&](std::size_t off, u32 v) { std::memcpy(d.data() + off, &v, 4); };
++    put(0x44, crc(0xC8, 0x59A0));
++    put(0x40, crc(0x44, 0x84));
++    put(0x00, crc(0x04, 0x3C));
++}
++
++struct VersusPlayer {
++    u16 id = 0;
++    QString name;
++    int total = 0;
++    u16 fp = 0, tp = 0;
++    u32 exp = 0;
++    u16 moves[4]{};
++    u8 times[4]{};
++};
++
++constexpr std::size_t PLAYER_START = 0x11F8;
++constexpr std::size_t PLAYER_SIZE = 0x6C;
++constexpr int MAX_PLAYERS = 100;
++constexpr int MIN_PLAYERS = 16;
++
++u16 Rd16(const std::vector<u8>& d, std::size_t o) {
++    return static_cast<u16>(d[o] | (d[o + 1] << 8));
++}
++void Wr16(std::vector<u8>& d, std::size_t o, u16 v) {
++    d[o] = static_cast<u8>(v);
++    d[o + 1] = static_cast<u8>(v >> 8);
++}
++
++/// Rewrites the roster of a 1v1 save with the chosen players (kept players keep their data).
++void WriteVersusRoster(std::vector<u8>& d, const std::vector<u16>& chosen,
++                       const std::map<u16, VersusPlayer>& table) {
++    const int old_count = std::min<int>(d[0x57], MAX_PLAYERS);
++    std::map<u16, std::vector<u8>> old_blocks;
++    std::vector<u8> tmpl(d.begin() + PLAYER_START, d.begin() + PLAYER_START + PLAYER_SIZE);
++    for (int i = 0; i < old_count; ++i) {
++        const std::size_t o = PLAYER_START + i * PLAYER_SIZE;
++        old_blocks[Rd16(d, o + 4)] = std::vector<u8>(d.begin() + o, d.begin() + o + PLAYER_SIZE);
++    }
++    for (int i = 0; i < MAX_PLAYERS; ++i) {
++        const std::size_t o = PLAYER_START + i * PLAYER_SIZE;
++        if (i >= static_cast<int>(chosen.size())) {
++            std::fill(d.begin() + o, d.begin() + o + PLAYER_SIZE, u8{0});
++            continue;
++        }
++        const u16 id = chosen[i];
++        std::vector<u8> b;
++        if (const auto it = old_blocks.find(id); it != old_blocks.end()) {
++            b = it->second;
++        } else {
++            const VersusPlayer& p = table.at(id);
++            b = tmpl;
++            std::memcpy(b.data(), &p.exp, 4);
++            Wr16(b, 0x04, id);
++            Wr16(b, 0x06, 0);
++            Wr16(b, 0x18, 20);
++            Wr16(b, 0x1A, 20);
++            Wr16(b, 0x34, p.fp);
++            Wr16(b, 0x36, p.tp);
++            for (int k = 0; k < 6; ++k) {
++                Wr16(b, 0x38 + 2 * k, k < 4 ? p.moves[k] : 0);
++                b[0x44 + k] = k < 4 && p.moves[k] ? p.times[k] : 0;
++            }
++            b[0x4A] = 99;
++            b[0x5B] = 0x00; // a free member: can be swapped in and out of the team
++        }
++        b[0x57] = static_cast<u8>(i + 1);
++        b[0x58] = static_cast<u8>(i + 1);
++        std::copy(b.begin(), b.end(), d.begin() + o);
++    }
++    d[0x57] = static_cast<u8>(chosen.size());
++    // Team lists and the title-screen party only reference players of the roster
++    const std::set<u16> roster(chosen.begin(), chosen.end());
++    auto fix_list = [&](std::size_t off, int n) {
++        std::set<u16> used;
++        for (int k = 0; k < n; ++k) {
++            const u16 v = Rd16(d, off + 2 * k);
++            if (v && roster.count(v)) {
++                used.insert(v);
++            }
++        }
++        auto next = chosen.begin();
++        for (int k = 0; k < n; ++k) {
++            const u16 v = Rd16(d, off + 2 * k);
++            if (v && roster.count(v)) {
++                continue;
++            }
++            while (next != chosen.end() && used.count(*next)) {
++                ++next;
++            }
++            if (next == chosen.end()) {
++                break;
++            }
++            Wr16(d, off + 2 * k, *next);
++            used.insert(*next);
++        }
++    };
++    fix_list(0x3c74, 16); // story team
++    fix_list(0x3c94, 16);
++    fix_list(0x3cc4, 16); // Connect team 1
++    fix_list(0x3ce4, 16); // Connect team 2
++    fix_list(0x3d04, 16); // Connect team 3
++    fix_list(0x9C, 4);
++    FixVersusChecksums(d);
++}
++
++std::map<u16, VersusPlayer> LoadVersusTable(const QString& path) {
++    std::map<u16, VersusPlayer> table;
++    QFile f(path);
++    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return table;
++    }
++    while (!f.atEnd()) {
++        const QString line = QString::fromUtf8(f.readLine()).trimmed();
++        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
++            continue;
++        }
++        const QStringList c = line.split(QLatin1Char('\t'));
++        if (c.size() < 14) {
++            continue;
++        }
++        VersusPlayer p;
++        p.id = static_cast<u16>(c[0].toUInt());
++        p.name = c[1];
++        p.total = c[2].toInt();
++        p.fp = static_cast<u16>(c[3].toUInt());
++        p.tp = static_cast<u16>(c[4].toUInt());
++        p.exp = c[5].toUInt();
++        for (int k = 0; k < 4; ++k) {
++            p.moves[k] = static_cast<u16>(c[6 + k].toUInt());
++            p.times[k] = static_cast<u8>(c[10 + k].toUInt());
++        }
++        table[p.id] = p;
++    }
++    return table;
++}
++} // namespace
++
++void CoopController::OnVersusPickPlayers() {
++    if (versus_storage || VersusActive()) {
++        ShowMessage(tr("Match 1v1"), tr("Quitte d'abord le salon 1v1 (le jeu doit être arrêté)."),
++                    true);
++        return;
++    }
++    std::string dir;
++    QString error;
++    if (!PrepareVersusStorage(dir, error)) {
++        ShowMessage(tr("Match 1v1"), error, true);
++        return;
++    }
++    const auto save_path = ToFsPath(dir +
++                                    "Nintendo 3DS/00000000000000000000000000000000/"
++                                    "00000000000000000000000000000000/title/00040000/000f7f00/"
++                                    "data/00000001/ina3O_save.dat");
++    std::vector<u8> d = ReadFileBytes(save_path);
++    const auto table = LoadVersusTable(QCoreApplication::applicationDirPath() +
++                                       QStringLiteral("/ie3_1v1/joueurs.tsv"));
++    if (d.size() < 0x10000 || table.empty()) {
++        ShowMessage(tr("Match 1v1"), tr("Sauvegarde 1v1 ou liste des joueurs introuvable."), true);
++        return;
++    }
++    std::vector<u16> current;
++    for (int i = 0; i < std::min<int>(d[0x57], MAX_PLAYERS); ++i) {
++        current.push_back(Rd16(d, PLAYER_START + i * PLAYER_SIZE + 4));
++    }
++    const std::set<u16> current_set(current.begin(), current.end());
++
++    QDialog dlg(window);
++    dlg.setWindowTitle(tr("Match 1v1 : mes 100 joueurs"));
++    dlg.resize(520, 640);
++    auto* layout = new QVBoxLayout(&dlg);
++    layout->addWidget(new QLabel(
++        tr("Coche jusqu'à 100 joueurs (limite du jeu). Ils seront niveau 99 avec leurs "
++           "techniques au maximum. Ta vraie sauvegarde n'est pas touchée."),
++        &dlg));
++    auto* search = new QLineEdit(&dlg);
++    search->setPlaceholderText(tr("Rechercher un joueur..."));
++    layout->addWidget(search);
++    auto* list = new QListWidget(&dlg);
++    layout->addWidget(list, 1);
++    auto* count_label = new QLabel(&dlg);
++    layout->addWidget(count_label);
++    auto* row = new QHBoxLayout();
++    auto* best = new QPushButton(tr("Les 100 plus forts"), &dlg);
++    auto* only_checked = new QCheckBox(tr("Voir seulement mes joueurs"), &dlg);
++    auto* none = new QPushButton(tr("Tout décocher"), &dlg);
++    row->addWidget(best);
++    row->addWidget(none);
++    row->addWidget(only_checked);
++    layout->addLayout(row);
++    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
++    layout->addWidget(buttons);
++
++    std::vector<const VersusPlayer*> sorted;
++    for (const auto& [id, p] : table) {
++        sorted.push_back(&p);
++    }
++    std::sort(sorted.begin(), sorted.end(), [](const VersusPlayer* a, const VersusPlayer* b) {
++        return a->name.compare(b->name, Qt::CaseInsensitive) < 0;
++    });
++    list->setUpdatesEnabled(false);
++    for (const VersusPlayer* p : sorted) {
++        auto* item = new QListWidgetItem(tr("%1   (puissance %2)").arg(p->name).arg(p->total), list);
++        item->setData(Qt::UserRole, p->id);
++        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
++        item->setCheckState(current_set.count(p->id) ? Qt::Checked : Qt::Unchecked);
++    }
++    list->setUpdatesEnabled(true);
++    int checked = 0;
++    auto recount = [&] {
++        checked = 0;
++        for (int i = 0; i < list->count(); ++i) {
++            checked += list->item(i)->checkState() == Qt::Checked;
++        }
++        count_label->setText(tr("%1 / 100 joueurs choisis (minimum %2)").arg(checked).arg(MIN_PLAYERS));
++        buttons->button(QDialogButtonBox::Ok)->setEnabled(checked >= MIN_PLAYERS && checked <= MAX_PLAYERS);
++    };
++    auto refilter = [&] {
++        const QString q = search->text().trimmed();
++        for (int i = 0; i < list->count(); ++i) {
++            auto* it = list->item(i);
++            const bool match = q.isEmpty() || it->text().contains(q, Qt::CaseInsensitive);
++            it->setHidden(!match || (only_checked->isChecked() && it->checkState() != Qt::Checked));
++        }
++    };
++    recount();
++    QObject::connect(list, &QListWidget::itemChanged, &dlg, [&](QListWidgetItem* it) {
++        if (it->checkState() == Qt::Checked && checked >= MAX_PLAYERS) {
++            const QSignalBlocker block(list);
++            it->setCheckState(Qt::Unchecked);
++            count_label->setText(tr("100 joueurs maximum : décoche quelqu'un d'abord."));
++            return;
++        }
++        recount();
++    });
++    QObject::connect(search, &QLineEdit::textChanged, &dlg, [&] { refilter(); });
++    QObject::connect(only_checked, &QCheckBox::toggled, &dlg, [&] { refilter(); });
++    QObject::connect(none, &QPushButton::clicked, &dlg, [&] {
++        const QSignalBlocker block(list);
++        for (int i = 0; i < list->count(); ++i) {
++            list->item(i)->setCheckState(Qt::Unchecked);
++        }
++        recount();
++        refilter();
++    });
++    QObject::connect(best, &QPushButton::clicked, &dlg, [&] {
++        std::vector<const VersusPlayer*> by_total = sorted;
++        std::stable_sort(by_total.begin(), by_total.end(),
++                         [](const VersusPlayer* a, const VersusPlayer* b) { return a->total > b->total; });
++        std::set<u16> top;
++        for (const VersusPlayer* p : by_total) {
++            if (top.size() >= static_cast<std::size_t>(MAX_PLAYERS)) {
++                break;
++            }
++            top.insert(p->id);
++        }
++        const QSignalBlocker block(list);
++        for (int i = 0; i < list->count(); ++i) {
++            auto* it = list->item(i);
++            it->setCheckState(top.count(static_cast<u16>(it->data(Qt::UserRole).toUInt()))
++                                  ? Qt::Checked
++                                  : Qt::Unchecked);
++        }
++        recount();
++        refilter();
++    });
++    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
++    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
++    if (dlg.exec() != QDialog::Accepted) {
++        return;
++    }
++    std::set<u16> picked;
++    for (int i = 0; i < list->count(); ++i) {
++        if (list->item(i)->checkState() == Qt::Checked) {
++            picked.insert(static_cast<u16>(list->item(i)->data(Qt::UserRole).toUInt()));
++        }
++    }
++    QString write_error;
++    const int written = ApplyVersusRoster(picked, write_error);
++    ShowMessage(tr("Match 1v1"),
++                written > 0 ? tr("C'est enregistré : %1 joueurs dans ta sauvegarde 1v1.\nDans le jeu : "
++                                 "Connect > Organiser l'équipe pour les mettre sur le terrain.")
++                                  .arg(written)
++                            : write_error,
++                written <= 0);
++}
++
++int CoopController::ApplyVersusRoster(const std::set<u16>& picked, QString& error) {
++    std::string dir;
++    if (!PrepareVersusStorage(dir, error)) {
++        return 0;
++    }
++    const auto save_path = ToFsPath(dir +
++                                    "Nintendo 3DS/00000000000000000000000000000000/"
++                                    "00000000000000000000000000000000/title/00040000/000f7f00/"
++                                    "data/00000001/ina3O_save.dat");
++    std::vector<u8> d = ReadFileBytes(save_path);
++    const auto table = LoadVersusTable(QCoreApplication::applicationDirPath() +
++                                       QStringLiteral("/ie3_1v1/joueurs.tsv"));
++    if (d.size() < 0x10000 || table.empty()) {
++        error = tr("Sauvegarde 1v1 ou liste des joueurs introuvable.");
++        return 0;
++    }
++    std::vector<u16> current;
++    for (int i = 0; i < std::min<int>(d[0x57], MAX_PLAYERS); ++i) {
++        current.push_back(Rd16(d, PLAYER_START + i * PLAYER_SIZE + 4));
++    }
++    const std::set<u16> current_set(current.begin(), current.end());
++    for (u16 id : picked) {
++        if (!table.count(id)) {
++            error = tr("Joueur inconnu : %1").arg(id);
++            return 0;
++        }
++    }
++    if (picked.size() < static_cast<std::size_t>(MIN_PLAYERS) ||
++        picked.size() > static_cast<std::size_t>(MAX_PLAYERS)) {
++        error = tr("Il faut entre %1 et 100 joueurs.").arg(MIN_PLAYERS);
++        return 0;
++    }
++    // Kept players stay in their order, new ones follow (strongest first)
++    std::vector<u16> chosen;
++    for (u16 id : current) {
++        if (picked.count(id)) {
++            chosen.push_back(id);
++        }
++    }
++    std::vector<const VersusPlayer*> added;
++    for (u16 id : picked) {
++        if (!current_set.count(id)) {
++            added.push_back(&table.at(id));
++        }
++    }
++    std::stable_sort(added.begin(), added.end(),
++                     [](const VersusPlayer* a, const VersusPlayer* b) { return a->total > b->total; });
++    for (const VersusPlayer* p : added) {
++        chosen.push_back(p->id);
++    }
++    WriteVersusRoster(d, chosen, table);
++    std::ofstream out(save_path, std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
++    if (!out) {
++        error = tr("Impossible d'écrire la sauvegarde 1v1.");
++        return 0;
++    }
++    LOG_INFO(Network, "Versus: wrote a roster of {} players", chosen.size());
++    return static_cast<int>(chosen.size());
++}
++
 +bool CoopController::PrepareVersusStorage(std::string& dir, QString& error) {
 +    dir = FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "sdmc_1v1/";
 +    const std::string data_dir = dir +
@@ -3206,7 +3609,7 @@
 +                                 "00000000000000000000000000000000/title/00040000/000f7f00/data/";
 +    const auto save = ToFsPath(data_dir + "00000001/ina3O_save.dat");
 +    std::error_code ec;
-+    if (std::filesystem::exists(save, ec)) {
++    if (std::filesystem::exists(save, ec) && !IsOldVersusSave(save)) {
 +        if (RepairVersusSave(save)) {
 +            LOG_INFO(Network, "Versus: repaired the 1v1 save (added players were locked in the party)");
 +        }
@@ -3258,8 +3661,8 @@
 +    std::filesystem::remove_all(dir, ec);
 +    ShowMessage(tr("Match 1v1"),
 +                ec ? tr("Impossible d'effacer : %1").arg(QString::fromStdString(ec.message()))
-+                   : tr("La sauvegarde 1v1 sera réinstallée (100 joueurs niveau 99) au prochain "
-+                        "match 1v1."),
++                   : tr("La sauvegarde 1v1 sera réinstallée (jeu terminé, 100 joueurs niveau 99) au "
++                        "prochain match 1v1."),
 +                bool(ec));
 +}
 +
