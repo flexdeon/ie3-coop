@@ -1,0 +1,3370 @@
+--- a/src/core/CMakeLists.txt	2026-11-29 19:50:54.405852600 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/CMakeLists.txt	2026-12-01 11:04:19.651853900 +0100
+@@ -481,6 +481,8 @@
+     memory.cpp
+     memory.h
+     movie.cpp
++    netplay.cpp
++    netplay.h
+     movie.h
+     nus_download.cpp
+     nus_download.h
+@@ -512,7 +514,7 @@
+ create_target_directory_groups(citra_core)
+ 
+ target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core input_common)
+-target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib)
++target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib enet)
+ target_link_libraries(citra_core PUBLIC dds-ktx PRIVATE cryptopp fmt lodepng open_source_archives)
+ 
+ if (ENABLE_WEB_SERVICE)--- a/src/core/core.cpp	2026-11-29 19:50:54.408752400 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/core.cpp	2026-12-01 12:06:04.984135900 +0100
+@@ -28,6 +28,7 @@
+ #endif
+ #include "core/cheats/cheats.h"
+ #include "core/core.h"
++#include "core/netplay.h"
+ #include "core/core_timing.h"
+ #include "core/dumping/backend.h"
+ #include "core/file_sys/ncch_container.h"
+@@ -193,6 +194,13 @@
+         break;
+     }
+ 
++    // IE3 Coop: save state transfers between the two players
++    if (save_state_request_status == SaveStateStatus::NONE && kernel.get() &&
++        !kernel->AreAsyncOperationsPending() && Netplay::Instance().HandleFrameBoundary(*this)) {
++        frame_limiter.WaitOnce();
++        return ResultStatus::Success;
++    }
++
+     if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
+         !kernel->AreAsyncOperationsPending()) {
+         const u32 slot = save_state_slot;--- a/src/core/rpc/udp_server.cpp	2026-11-29 19:50:54.426661000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/rpc/udp_server.cpp	2026-12-01 15:01:15.606978200 +0100
+@@ -9,14 +9,27 @@
+ #include "core/rpc/packet.h"
+ #include "core/rpc/udp_server.h"
+ 
++#include <cstdlib>
++
+ namespace Core::RPC {
+ 
++static unsigned short RpcPort() {
++    // IE3 Coop: lets several instances run side by side for tests
++    if (const char* env = std::getenv("AZAHAR_RPC_PORT")) {
++        const int port = std::atoi(env);
++        if (port > 0 && port < 65536) {
++            return static_cast<unsigned short>(port);
++        }
++    }
++    return 45987;
++}
++
+ class UDPServer::Impl {
+ public:
+     explicit Impl(std::function<void(std::unique_ptr<Packet>)> new_request_callback)
+         // Use a random high port
+         // TODO: Make configurable or increment port number on failure
+-        : socket(io_context, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), 45987)),
++        : socket(io_context, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), RpcPort())),
+           new_request_callback(std::move(new_request_callback)) {
+ 
+         EnsureBufferSize<boost::asio::socket_base::send_buffer_size>(MAX_PACKET_SIZE * 2);--- a/src/core/hle/service/hid/hid.cpp	2026-11-29 19:50:54.420547500 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/hle/service/hid/hid.cpp	2026-12-01 11:04:05.175719000 +0100
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <numeric>
++#include <optional>
+ #include <boost/serialization/array.hpp>
+ #include <boost/serialization/shared_ptr.hpp>
+ #include <boost/serialization/unique_ptr.hpp>
+@@ -24,6 +25,7 @@
+ #include "core/hle/service/ir/ir_user.h"
+ #include "core/hle/service/service.h"
+ #include "core/movie.h"
++#include "core/netplay.h"
+ 
+ SERVICE_CONSTRUCT_IMPL(Service::HID::Module)
+ SERIALIZE_EXPORT_IMPL(Service::HID::Module)
+@@ -249,6 +251,50 @@
+         circle_pad_old_y.erase(circle_pad_old_y.begin());
+         circle_pad_old_y.push_back(circle_pad_new_y);
+ 
++        // IE3 Coop: exchange the local input with the other player and use the merged one
++        auto& coop = Core::Netplay::Instance();
++        std::optional<Core::NetplayInput> coop_merged;
++        if (coop.IsLockstepActive()) {
++            Core::NetplayInput coop_in;
++            coop_in.buttons = state.hex & 0x0FFFFFFF;
++            coop_in.circle_x = circle_pad_x;
++            coop_in.circle_y = circle_pad_y;
++            bool coop_pressed = false;
++            float coop_x = 0.0f, coop_y = 0.0f;
++            std::tie(coop_x, coop_y, coop_pressed) = touch_device->GetStatus();
++            if (!coop_pressed && touch_btn_device) {
++                std::tie(coop_x, coop_y, coop_pressed) = touch_btn_device->GetStatus();
++            }
++            if (!coop_pressed && controller_touch_device) {
++                std::tie(coop_x, coop_y, coop_pressed) = controller_touch_device->GetStatus();
++            }
++            coop_in.touch = coop_pressed ? 1 : 0;
++            coop_in.touch_x = std::min<u16>(static_cast<u16>(coop_x * Core::kScreenBottomWidth),
++                                            Core::kScreenBottomWidth - 1);
++            coop_in.touch_y = std::min<u16>(static_cast<u16>(coop_y * Core::kScreenBottomHeight),
++                                            Core::kScreenBottomHeight - 1);
++            if (!coop_pressed && input.touch_pressed) {
++                coop_in.touch = 1;
++                coop_in.touch_x = std::min<u16>(input.touch_x, Core::kScreenBottomWidth - 1);
++                coop_in.touch_y = std::min<u16>(input.touch_y, Core::kScreenBottomHeight - 1);
++            }
++            coop.ExchangeInput(coop_in);
++            state.hex = (state.hex & 0xF0000000) | (coop_in.buttons & 0x0FFFFFFF);
++            circle_pad_x = coop_in.circle_x;
++            circle_pad_y = coop_in.circle_y;
++            coop_merged = coop_in;
++
++            auto& coop_core = system.GetRunningCore();
++            u64 coop_hash = coop_core.GetPC();
++            for (int i = 0; i < 16; ++i) {
++                coop_hash = coop_hash * 1099511628211ULL ^ coop_core.GetReg(i);
++            }
++            coop_hash ^= static_cast<u64>(coop_core.GetCPSR()) << 32;
++            coop_hash ^= system.CoreTiming().GetTicks() * 31;
++            coop_hash ^= static_cast<u64>(coop_in.buttons) << 7;
++            coop.MixStateHash(coop_hash);
++        }
++
+         system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
+ 
+         const DirectionState direction = GetStickDirectionState(circle_pad_x, circle_pad_y);
+@@ -290,20 +336,26 @@
+         // Get the current touch entry
+         TouchDataEntry& touch_entry = mem->touch.entries[mem->touch.index];
+         bool pressed = false;
+-        float x, y;
+-        std::tie(x, y, pressed) = touch_device->GetStatus();
+-        if (!pressed && touch_btn_device) {
+-            std::tie(x, y, pressed) = touch_btn_device->GetStatus();
+-        }
+-        if (!pressed && controller_touch_device) {
+-            std::tie(x, y, pressed) = controller_touch_device->GetStatus();
+-        }
+-        touch_entry.x = static_cast<u16>(x * Core::kScreenBottomWidth);
+-        touch_entry.y = static_cast<u16>(y * Core::kScreenBottomHeight);
+-        if (!pressed && input.touch_pressed) {
+-            pressed = true;
+-            touch_entry.x = std::min<u16>(input.touch_x, Core::kScreenBottomWidth - 1);
+-            touch_entry.y = std::min<u16>(input.touch_y, Core::kScreenBottomHeight - 1);
++        if (coop_merged) {
++            pressed = coop_merged->touch != 0;
++            touch_entry.x = coop_merged->touch_x;
++            touch_entry.y = coop_merged->touch_y;
++        } else {
++            float x, y;
++            std::tie(x, y, pressed) = touch_device->GetStatus();
++            if (!pressed && touch_btn_device) {
++                std::tie(x, y, pressed) = touch_btn_device->GetStatus();
++            }
++            if (!pressed && controller_touch_device) {
++                std::tie(x, y, pressed) = controller_touch_device->GetStatus();
++            }
++            touch_entry.x = static_cast<u16>(x * Core::kScreenBottomWidth);
++            touch_entry.y = static_cast<u16>(y * Core::kScreenBottomHeight);
++            if (!pressed && input.touch_pressed) {
++                pressed = true;
++                touch_entry.x = std::min<u16>(input.touch_x, Core::kScreenBottomWidth - 1);
++                touch_entry.y = std::min<u16>(input.touch_y, Core::kScreenBottomHeight - 1);
++            }
+         }
+         touch_entry.valid.Assign(pressed ? 1 : 0);
+ 
+@@ -373,6 +425,12 @@
+         accelerometer_entry.z = static_cast<s16>(accel.z);
+     }
+ 
++    if (Core::Netplay::DeterministicMode()) {
++        accelerometer_entry.x = 0;
++        accelerometer_entry.y = 0;
++        accelerometer_entry.z = 0;
++    }
++
+     system.Movie().HandleAccelerometerStatus(accelerometer_entry);
+ 
+     // Make up "raw" entry
+@@ -422,6 +480,12 @@
+         gyroscope_entry.z = static_cast<s16>(gyro.z);
+     }
+ 
++    if (Core::Netplay::DeterministicMode()) {
++        gyroscope_entry.x = 0;
++        gyroscope_entry.y = 0;
++        gyroscope_entry.z = 0;
++    }
++
+     system.Movie().HandleGyroscopeStatus(gyroscope_entry);
+ 
+     // Make up "raw" entry--- a/src/core/hle/service/ir/ir_rst.cpp	2026-11-29 19:50:54.421531000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/hle/service/ir/ir_rst.cpp	2026-12-01 11:04:18.726585000 +0100
+@@ -14,6 +14,7 @@
+ #include "core/hle/service/hid/hid.h"
+ #include "core/hle/service/ir/ir_rst.h"
+ #include "core/movie.h"
++#include "core/netplay.h"
+ 
+ SERIALIZE_EXPORT_IMPL(Service::IR::IR_RST)
+ SERVICE_CONSTRUCT_IMPL(Service::IR::IR_RST)
+@@ -99,6 +100,13 @@
+         c_stick_x = static_cast<s16>(c_stick_x_f * MAX_CSTICK_RADIUS);
+         c_stick_y = static_cast<s16>(c_stick_y_f * MAX_CSTICK_RADIUS);
+ 
++        if (Core::Netplay::DeterministicMode()) {
++            // IE3 Coop: ZL/ZR and the C-stick are not shared, keep them neutral
++            state.hex = 0;
++            c_stick_x = 0;
++            c_stick_y = 0;
++        }
++
+         system.Movie().HandleIrRst(state, c_stick_x, c_stick_y);
+ 
+         if (!raw_c_stick) {--- a/src/core/hle/service/cfg/cfg.cpp	2026-11-29 19:50:54.418499500 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/core/hle/service/cfg/cfg.cpp	2026-12-01 11:04:19.246284500 +0100
+@@ -18,6 +18,7 @@
+ #include "common/string_util.h"
+ #include "common/swap.h"
+ #include "core/core.h"
++#include "core/netplay.h"
+ #include "core/file_sys/archive_systemsavedata.h"
+ #include "core/file_sys/errors.h"
+ #include "core/file_sys/file_backend.h"
+@@ -1251,6 +1252,13 @@
+ }
+ 
+ std::pair<u32, u64> Module::GenerateConsoleUniqueId() const {
++    if (Core::Netplay::DeterministicMode()) {
++        // IE3 Coop: both players must generate the same console data
++        constexpr u32 coop_random = 0x1E3C;
++        constexpr u64 coop_seed = 0x00000002A5C3E1F7ULL;
++        return std::make_pair(coop_random,
++                              (coop_seed & 0x3FFFFFFFF) | (static_cast<u64>(coop_random) << 48));
++    }
+     CryptoPP::AutoSeededRandomPool rng;
+     const u32 random_number = rng.GenerateWord32(0, 0xFFFF);--- a/src/citra_qt/CMakeLists.txt	2026-11-29 19:50:54.395370200 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/citra_qt/CMakeLists.txt	2026-12-01 11:06:25.640068700 +0100
+@@ -146,6 +146,8 @@
+     movie/movie_record_dialog.cpp
+     movie/movie_record_dialog.h
+     movie/movie_record_dialog.ui
++    coop/coop.cpp
++    coop/coop.h
+     multiplayer/chat_room.cpp
+     multiplayer/chat_room.h
+     multiplayer/chat_room.ui--- a/src/citra_qt/citra_qt.cpp	2026-11-29 19:50:54.396242000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/citra_qt/citra_qt.cpp	2026-12-01 15:02:19.232316100 +0100
+@@ -47,6 +47,7 @@
+ #include "citra_qt/camera/still_image_camera.h"
+ #include "citra_qt/citra_qt.h"
+ #include "citra_qt/compatibility_list.h"
++#include "citra_qt/coop/coop.h"
+ #include "citra_qt/configuration/config.h"
+ #include "citra_qt/configuration/configure_dialog.h"
+ #include "citra_qt/configuration/configure_per_game.h"
+@@ -281,6 +282,7 @@
+ 
+     QStringList args = QApplication::arguments();
+     QString game_path;
++    CoopController::AutoOptions coop_auto;
+     std::optional<bool> fullscreen_override;
+     for (int i = 1; i < args.size(); ++i) {
+         // Preserves drag/drop functionality
+@@ -400,6 +402,62 @@
+             continue;
+         }
+ 
++        // IE3 Coop options
++        if (args[i] == QStringLiteral("--coop-host") && i + 1 < args.size()) {
++            coop_auto.enabled = true;
++            coop_auto.host = true;
++            coop_auto.port = static_cast<u16>(args[++i].toUInt());
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-join") && i + 1 < args.size()) {
++            coop_auto.enabled = true;
++            coop_auto.host = false;
++            const QString target = args[++i];
++            const int colon = target.lastIndexOf(QChar::fromLatin1(':'));
++            coop_auto.address = colon > 0 ? target.left(colon) : target;
++            if (colon > 0) {
++                coop_auto.port = static_cast<u16>(target.mid(colon + 1).toUInt());
++            }
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-name") && i + 1 < args.size()) {
++            coop_auto.nickname = args[++i];
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-delay") && i + 1 < args.size()) {
++            coop_auto.delay_ms = args[++i].toInt();
++            continue;
++        }
++        if (args[i] == QStringLiteral("--vs-host")) {
++            coop_auto.enabled = true;
++            coop_auto.versus_host = true;
++            coop_auto.port = 24872;
++            continue;
++        }
++        if (args[i] == QStringLiteral("--vs-join") && i + 1 < args.size()) {
++            coop_auto.enabled = true;
++            coop_auto.versus_join = true;
++            coop_auto.address = args[++i];
++            coop_auto.port = 24872;
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-test-modes")) {
++            coop_auto.test_modes = true;
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-together")) {
++            coop_auto.start_together = true;
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-test-input")) {
++            coop_auto.test_input = true;
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-quit-after") && i + 1 < args.size()) {
++            coop_auto.quit_after_seconds = args[++i].toInt();
++            continue;
++        }
++
+         // Launch game at path
+         if (i == args.size() - 1 && !args[i].startsWith(QChar::fromLatin1('-'))) {
+             game_path = args[i];
+@@ -468,6 +526,17 @@
+     ConnectMenuEvents();
+     ConnectWidgetEvents();
+ 
++    coop = new CoopController(
++        this, system, [this](const QString& rom) { BootGame(rom); },
++        [this] {
++            if (emulation_running) {
++                OnStopGame();
++            }
++        },
++        [this] { return emulation_running; });
++    coop->CreateMenu(menuBar());
++    statusBar()->insertPermanentWidget(0, coop->GetStatusLabel());
++
+     LOG_INFO(Frontend, "Azahar Version: {} | {}-{}", Common::g_build_fullname, Common::g_scm_branch,
+              Common::g_scm_desc);
+     std::string build_variant = Common::g_build_variant;
+@@ -555,7 +624,9 @@
+     physical_devices = GetVulkanPhysicalDevices();
+ #endif
+ 
+-    if (!game_path.isEmpty()) {
++    if (coop_auto.enabled && !game_path.isEmpty()) {
++        coop->AutoStart(coop_auto, game_path);
++    } else if (!game_path.isEmpty()) {
+         BootGame(game_path);
+     }
+ }
+@@ -1652,9 +1723,13 @@
+     game_list->SaveInterfaceLayout();
+     config->Save();
+ 
++    // IE3 Coop: forces the session settings and arms the lockstep (no-op outside coop)
++    coop->BeforeLoadROM();
++
+     if (!LoadROM(filename)) {
+         render_window->ReleaseRenderTarget();
+         secondary_window->ReleaseRenderTarget();
++        coop->OnBootFailed();
+         return;
+     }
+ 
+@@ -1743,6 +1818,11 @@
+         return;
+     }
+ 
++    // IE3 Coop: end the session and restore the user's settings
++    if (coop) {
++        coop->OnGameShutdown();
++    }
++
+     if (ui->action_Fullscreen->isChecked()) {
+         HideFullscreen();
+     }
+@@ -3100,6 +3180,14 @@
+         return;
+     }
+ 
++    if (coop && coop->IsSessionActive()) {
++        QMessageBox::information(this, tr("Coop IE3"),
++                                 tr("Les états de sauvegarde ne peuvent pas être chargés pendant "
++                                    "une partie en coop (vos deux jeux ne seraient plus "
++                                    "identiques). Utilise la sauvegarde du jeu."));
++        return;
++    }
++
+     QAction* action = qobject_cast<QAction*>(sender());
+     ASSERT(action);
+ 
+@@ -3117,6 +3205,11 @@
+ }
+ 
+ void GMainWindow::OnConfigure() {
++    if (coop && coop->IsSessionActive()) {
++        QMessageBox::information(this, tr("Coop IE3"),
++                                 tr("Arrête la partie coop avant de modifier la configuration."));
++        return;
++    }
+     game_list->SetDirectoryWatcherEnabled(false);
+     Settings::SetConfiguringGlobal(true);
+     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,--- a/src/citra_qt/citra_qt.h	2026-11-29 19:50:54.396242000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/a/src/citra_qt/citra_qt.h	2026-12-01 11:06:25.992582000 +0100
+@@ -32,6 +32,7 @@
+ #include <filesystem>
+ 
+ class AboutDialog;
++class CoopController;
+ class QtConfig;
+ class ClickableLabel;
+ class EmuThread;
+@@ -395,6 +396,7 @@
+     bool message_label_used_for_movie = false;
+ 
+     MultiplayerState* multiplayer_state = nullptr;
++    CoopController* coop = nullptr;
+ 
+     LedWidget* notification_led = nullptr;--- /dev/null	2026-12-01 16:15:25.000000000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.h	2026-12-01 13:01:37.535263900 +0100
+@@ -0,0 +1,270 @@
++// IE3 Coop: lockstep input netplay for Azahar.
++// Both peers run the same title from the same save data and the same forced
++// deterministic settings, and exchange their inputs for every HID pad update.
++// Each HID update uses the merged inputs of both players, so both emulations
++// stay identical.
++
++#pragma once
++
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++#include "common/common_types.h"
++
++namespace Core {
++
++class System;
++
++struct NetplayInput {
++    u32 buttons = 0;
++    s16 circle_x = 0;
++    s16 circle_y = 0;
++    u16 touch_x = 0;
++    u16 touch_y = 0;
++    u8 touch = 0;
++};
++
++struct NetplayFile {
++    std::string path; ///< Relative to the user directory, with '/' separators
++    std::vector<u8> data;
++};
++
++struct NetplaySettings {
++    s32 cpu_clock_percentage = 100;
++    bool is_new_3ds = true;
++    bool lle_applets = true;
++    s32 region_value = -1;
++    u32 audio_emulation = 0;
++    bool enable_required_online_lle_modules = false;
++    bool delay_start_for_lle_modules = true;
++    std::vector<std::pair<std::string, bool>> lle_modules;
++};
++
++struct NetplaySession {
++    u32 input_delay = 12;
++    u64 init_time = 0;
++    s64 init_ticks = 0;
++    NetplaySettings settings;
++    std::vector<std::string> sync_roots; ///< Paths (relative to user dir) replaced on the client
++    std::vector<NetplayFile> files;
++    std::string peer_name;
++    bool start_together = true;
++};
++
++class Netplay {
++public:
++    enum class Role : u8 { None, Host, Client };
++
++    enum class Event : int {
++        PeerConnected,
++        SessionReady,
++        Disconnected,
++        Error,
++        Desync,
++        Info,
++    };
++
++    using EventCallback = std::function<void(Event, const std::string&)>;
++
++    static Netplay& Instance();
++
++    static constexpr u32 PROTOCOL_VERSION = 2;
++
++    enum class Mode : u8 { Free, Together, Syncing };
++    static constexpr u16 DEFAULT_PORT = 24900;
++
++    // ---- Frontend (UI thread) ----
++    void SetEventCallback(EventCallback cb);
++
++    struct RomInfo {
++        u64 program_id = 0;
++        u64 size = 0;
++        u64 fingerprint = 0;
++    };
++    static bool ComputeRomInfo(const std::string& path, u64 program_id, RomInfo& out);
++
++    bool Host(u16 port, const std::string& nickname, const RomInfo& rom, u32 input_delay,
++              bool start_together, std::string& error);
++    bool Join(const std::string& address, u16 port, const std::string& nickname,
++              const RomInfo& rom, std::string& error);
++    /// Ends the session and the network connection.
++    void Leave();
++
++    /// Returns the session once SessionReady was signaled (both roles).
++    std::optional<NetplaySession> GetSession();
++
++    /// Client: backs up then replaces the local save data with the host's.
++    static bool ApplySessionFiles(const NetplaySession& session, std::string& error);
++
++    /// Both roles: forces the deterministic settings of the session. RestoreSettings undoes it.
++    void ApplySessionSettings(const NetplaySession& session);
++    void RestoreSettings();
++    bool SettingsApplied() const {
++        return settings_applied;
++    }
++
++    /// Called right before the game boots: arms the lockstep if the session starts together.
++    void StartSessionGame();
++
++    /// "Bring my friend into my game": sends my current state to the other player, then both
++    /// play together (lockstep). Processed by the emulation thread at the next frame boundary.
++    void RequestSync();
++    /// Back to free mode: each player continues alone.
++    void RequestFree();
++
++    /// Emulation thread, at a frame boundary with no pending async operation. Returns true when
++    /// a save state was captured or loaded.
++    bool HandleFrameBoundary(System& system);
++
++    Mode GetMode() const {
++        return mode.load();
++    }
++
++    Role GetRole() const {
++        return role.load();
++    }
++    bool IsConnected() const {
++        return connected.load();
++    }
++    bool IsLockstepActive() const {
++        return armed.load();
++    }
++    bool IsStalled() const {
++        return stalled.load();
++    }
++    bool HasDesynced() const {
++        return desynced.load();
++    }
++    u32 GetPingMs() const {
++        return ping_ms.load();
++    }
++    u32 GetInputDelay() const {
++        return input_delay.load();
++    }
++    u64 GetFrame() const {
++        return frame_counter.load();
++    }
++    u64 GetHashesMatched() const {
++        return hashes_matched.load();
++    }
++    std::string GetPeerName();
++
++    /// Test mode: generates pseudo random local inputs (used to check determinism).
++    void SetTestInput(bool enabled) {
++        test_input = enabled;
++    }
++
++    // ---- Emulation thread ----
++    /// Called for every HID pad update. io holds the local input on entry and the merged input
++    /// of both players on return.
++    void ExchangeInput(NetplayInput& io);
++    /// Called after ExchangeInput with values describing the emulated state at that point.
++    void MixStateHash(u64 value);
++
++    /// True while lockstep runs: the core uses it to make console data generation deterministic.
++    static bool DeterministicMode() {
++        return Instance().deterministic.load();
++    }
++
++private:
++    Netplay();
++    ~Netplay();
++
++    void NetworkLoop();
++    void Send(std::vector<u8> packet);
++    void HandlePacket(const u8* data, std::size_t size);
++    void Emit(Event ev, const std::string& message);
++    void StopThread();
++    bool BuildHostSession(NetplaySession& session, std::string& error);
++    NetplayInput MakeTestInput();
++    void ArmLockstep(u32 epoch);
++    bool CaptureAndSendState(System& system);
++    bool LoadReceivedState(System& system);
++    static bool CollectFiles(const std::vector<std::string>& roots, std::vector<NetplayFile>& files,
++                             std::string& error);
++    static bool WriteSyncFiles(const std::vector<std::string>& roots,
++                               const std::vector<NetplayFile>& files, bool wipe_roots,
++                               std::string& error);
++
++    std::atomic<Role> role{Role::None};
++    std::atomic<bool> connected{false};
++    std::atomic<bool> armed{false};
++    std::atomic<bool> stalled{false};
++    std::atomic<bool> desynced{false};
++    std::atomic<bool> stop_thread{false};
++    std::atomic<u32> ping_ms{0};
++    std::atomic<u32> input_delay{12};
++    std::atomic<u64> frame_counter{0};
++    std::atomic<u64> hashes_matched{0};
++    std::atomic<Mode> mode{Mode::Free};
++    std::atomic<bool> deterministic{false};
++    std::atomic<bool> sync_requested{false};
++    std::atomic<bool> incoming_sync{false};
++    std::atomic<bool> free_requested{false};
++    std::atomic<u32> active_epoch{0};
++    std::atomic<u32> ready_epoch{0};
++    bool start_together = true;
++    // Received save state waiting to be loaded by the emulation thread
++    struct PendingState {
++        u32 epoch = 0;
++        std::vector<std::string> roots;
++        std::vector<NetplayFile> files;
++        std::vector<u8> state;
++    };
++    std::optional<PendingState> pending_state; // guarded by session_mutex
++    bool test_input = false;
++
++    std::thread net_thread;
++    void* enet_host = nullptr; // ENetHost*
++    void* enet_peer = nullptr; // ENetPeer*
++
++    std::mutex callback_mutex;
++    EventCallback callback;
++
++    std::mutex out_mutex;
++    std::deque<std::vector<u8>> outgoing;
++
++    std::mutex in_mutex;
++    std::condition_variable in_cv;
++    std::map<u64, NetplayInput> remote_inputs;
++    std::map<u64, u64> remote_hashes;
++    std::map<u64, u64> local_hashes;
++
++    // Emulation thread only
++    std::deque<NetplayInput> local_queue;
++    // Touch screen arbitration: the first player who touches keeps the screen until he releases,
++    // the other player's gesture is recorded and replayed right after (never mixed).
++    struct TouchSample {
++        u16 x;
++        u16 y;
++        bool pressed;
++    };
++    std::deque<TouchSample> touch_queue[2];
++    bool touch_recording[2] = {false, false};
++    int touch_owner = -1;
++    NetplayInput MergeInputs(const NetplayInput& p1, const NetplayInput& p2);
++    u64 rolling_hash = 0;
++    u64 test_rng = 0;
++    u32 test_hold = 0;
++    NetplayInput test_current{};
++
++    std::mutex session_mutex;
++    std::optional<NetplaySession> session;
++    std::string nickname;
++    std::string peer_name;
++    RomInfo rom_info{};
++
++    // Saved settings
++    bool settings_applied = false;
++    struct Saved;
++    Saved* saved = nullptr;
++};
++
++} // namespace Core--- /dev/null	2026-12-01 16:15:26.000000000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.cpp	2026-12-01 13:05:37.929013600 +0100
+@@ -0,0 +1,1567 @@
++// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <enet/enet.h>
++#include <fmt/format.h>
++#include "common/file_util.h"
++#include "common/hash.h"
++#include "common/logging/log.h"
++#include "common/settings.h"
++#include "common/string_util.h"
++#include "core/core.h"
++#include "core/netplay.h"
++
++namespace Core {
++
++namespace {
++
++namespace fs = std::filesystem;
++
++constexpr u32 MAGIC = 0x43334549; // "IE3C"
++constexpr u64 HASH_INTERVAL = 600; // HID updates (~2.5 s)
++constexpr std::size_t MAX_SYNC_BYTES = 48 * 1024 * 1024;
++constexpr const char* ZERO_ID = "00000000000000000000000000000000";
++
++enum PacketType : u8 {
++    PKT_HELLO = 1,
++    PKT_WELCOME = 2,
++    PKT_REJECT = 3,
++    PKT_INPUT = 4,
++    PKT_HASH = 5,
++    PKT_BYE = 6,
++    PKT_SYNC_STATE = 7,
++    PKT_SYNC_READY = 8,
++    PKT_FREE = 9,
++};
++
++class Writer {
++public:
++    void U8(u8 v) {
++        buf.push_back(v);
++    }
++    void U16(u16 v) {
++        Raw(&v, sizeof(v));
++    }
++    void U32(u32 v) {
++        Raw(&v, sizeof(v));
++    }
++    void U64(u64 v) {
++        Raw(&v, sizeof(v));
++    }
++    void Str(const std::string& s) {
++        U32(static_cast<u32>(s.size()));
++        Raw(s.data(), s.size());
++    }
++    void Bytes(const std::vector<u8>& b) {
++        U32(static_cast<u32>(b.size()));
++        Raw(b.data(), b.size());
++    }
++    void Raw(const void* p, std::size_t n) {
++        const u8* c = static_cast<const u8*>(p);
++        buf.insert(buf.end(), c, c + n);
++    }
++    std::vector<u8> buf;
++};
++
++class Reader {
++public:
++    Reader(const u8* d, std::size_t s) : data(d), size(s) {}
++    bool ok = true;
++    u8 U8() {
++        u8 v = 0;
++        Raw(&v, 1);
++        return v;
++    }
++    u16 U16() {
++        u16 v = 0;
++        Raw(&v, 2);
++        return v;
++    }
++    u32 U32() {
++        u32 v = 0;
++        Raw(&v, 4);
++        return v;
++    }
++    u64 U64() {
++        u64 v = 0;
++        Raw(&v, 8);
++        return v;
++    }
++    std::string Str() {
++        const u32 n = U32();
++        if (!ok || n > size - pos) {
++            ok = false;
++            return {};
++        }
++        std::string s(reinterpret_cast<const char*>(data + pos), n);
++        pos += n;
++        return s;
++    }
++    std::vector<u8> Bytes() {
++        const u32 n = U32();
++        if (!ok || n > size - pos) {
++            ok = false;
++            return {};
++        }
++        std::vector<u8> v(data + pos, data + pos + n);
++        pos += n;
++        return v;
++    }
++    void Raw(void* out, std::size_t n) {
++        if (!ok || n > size - pos) {
++            ok = false;
++            std::memset(out, 0, n);
++            return;
++        }
++        std::memcpy(out, data + pos, n);
++        pos += n;
++    }
++
++private:
++    const u8* data;
++    std::size_t size;
++    std::size_t pos = 0;
++};
++
++void WriteInput(Writer& w, const NetplayInput& in) {
++    w.U32(in.buttons);
++    w.U16(static_cast<u16>(in.circle_x));
++    w.U16(static_cast<u16>(in.circle_y));
++    w.U16(in.touch_x);
++    w.U16(in.touch_y);
++    w.U8(in.touch);
++}
++
++NetplayInput ReadInput(Reader& r) {
++    NetplayInput in;
++    in.buttons = r.U32();
++    in.circle_x = static_cast<s16>(r.U16());
++    in.circle_y = static_cast<s16>(r.U16());
++    in.touch_x = r.U16();
++    in.touch_y = r.U16();
++    in.touch = r.U8();
++    return in;
++}
++
++fs::path ToPath(const std::string& utf8) {
++#ifdef _WIN32
++    return fs::path(Common::UTF8ToUTF16W(utf8));
++#else
++    return fs::path(utf8);
++#endif
++}
++
++std::string FromPath(const fs::path& p) {
++    const auto u8s = p.generic_u8string();
++    return std::string(u8s.begin(), u8s.end());
++}
++
++// A sync path is "<kind>:<relative path>", kind being nand, sdmc or sysdata.
++bool ResolveSyncPath(const std::string& spec, fs::path& out) {
++    const auto colon = spec.find(':');
++    if (colon == std::string::npos) {
++        return false;
++    }
++    const std::string kind = spec.substr(0, colon);
++    const std::string rel = spec.substr(colon + 1);
++    if (rel.empty() || rel.find('\\') != std::string::npos || rel.front() == '/') {
++        return false;
++    }
++    // Refuse any path component that could leave the directory
++    std::size_t start = 0;
++    while (start <= rel.size()) {
++        const auto end = rel.find('/', start);
++        const std::string part =
++            rel.substr(start, end == std::string::npos ? std::string::npos : end - start);
++        if (part.empty() || part == "." || part == ".." || part.find(':') != std::string::npos) {
++            return false;
++        }
++        if (end == std::string::npos) {
++            break;
++        }
++        start = end + 1;
++    }
++    FileUtil::UserPath base;
++    if (kind == "nand") {
++        base = FileUtil::UserPath::NANDDir;
++    } else if (kind == "sdmc") {
++        base = FileUtil::UserPath::SDMCDir;
++    } else if (kind == "sysdata") {
++        base = FileUtil::UserPath::SysDataDir;
++    } else {
++        return false;
++    }
++    out = ToPath(FileUtil::GetUserPath(base)) / ToPath(rel);
++    return true;
++}
++
++// Only these roots may be replaced on the client.
++bool IsAllowedRoot(const std::string& root) {
++    if (root == "nand:data" || root == "sysdata:mcu.dat") {
++        return true;
++    }
++    const std::string prefix = fmt::format("sdmc:Nintendo 3DS/{}/{}/", ZERO_ID, ZERO_ID);
++    if (root.rfind(prefix, 0) != 0) {
++        return false;
++    }
++    const std::string rest = root.substr(prefix.size());
++    return rest == "extdata" || rest.rfind("title/", 0) == 0;
++}
++
++bool IsInsideRoots(const std::string& path, const std::vector<std::string>& roots) {
++    for (const auto& root : roots) {
++        if (path == root || path.rfind(root + "/", 0) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool ReadWholeFile(const fs::path& p, std::vector<u8>& out) {
++    std::ifstream f(p, std::ios::binary);
++    if (!f) {
++        return false;
++    }
++    f.seekg(0, std::ios::end);
++    const auto size = static_cast<std::size_t>(f.tellg());
++    f.seekg(0, std::ios::beg);
++    out.resize(size);
++    if (size > 0) {
++        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
++    }
++    return static_cast<bool>(f) || f.eof();
++}
++
++} // namespace
++
++struct Netplay::Saved {
++    Settings::InitClock init_clock;
++    u64 init_time;
++    s64 init_time_offset;
++    Settings::InitTicks init_ticks_type;
++    s64 init_ticks_override;
++    bool deterministic_async_operations;
++    bool async_fs_operations;
++    Settings::BatteryLevelSource battery_state_source;
++    bool battery_charging;
++    u8 battery_level;
++    u16 steps_per_hour;
++    bool plugin_loader_enabled;
++    bool simulate_3ds_gpu_timings;
++    u16 delay_game_render_thread_us;
++    AudioCore::InputType input_type;
++    std::array<std::string, Service::CAM::NumCameras> camera_name;
++    bool use_cpu_jit;
++    s32 cpu_clock_percentage;
++    bool is_new_3ds;
++    bool lle_applets;
++    s32 region_value;
++    Settings::AudioEmulation audio_emulation;
++    bool enable_required_online_lle_modules;
++    bool delay_start_for_lle_modules;
++    std::unordered_map<std::string, bool> lle_modules;
++};
++
++Netplay& Netplay::Instance() {
++    static Netplay instance;
++    return instance;
++}
++
++Netplay::Netplay() = default;
++
++Netplay::~Netplay() {
++    StopThread();
++    delete saved;
++}
++
++void Netplay::SetEventCallback(EventCallback cb) {
++    std::scoped_lock lock{callback_mutex};
++    callback = std::move(cb);
++}
++
++void Netplay::Emit(Event ev, const std::string& message) {
++    LOG_INFO(Network, "Coop: {}", message);
++    EventCallback cb;
++    {
++        std::scoped_lock lock{callback_mutex};
++        cb = callback;
++    }
++    if (cb) {
++        cb(ev, message);
++    }
++}
++
++std::string Netplay::GetPeerName() {
++    std::scoped_lock lock{session_mutex};
++    return peer_name;
++}
++
++bool Netplay::ComputeRomInfo(const std::string& path, u64 program_id, RomInfo& out) {
++    std::ifstream f(ToPath(path), std::ios::binary);
++    if (!f) {
++        return false;
++    }
++    f.seekg(0, std::ios::end);
++    const u64 size = static_cast<u64>(f.tellg());
++    constexpr u64 CHUNK = 1024 * 1024;
++    std::vector<u8> buf;
++    u64 hash = size;
++    const u64 offsets[3] = {0, size / 2, size > CHUNK ? size - CHUNK : 0};
++    for (const u64 off : offsets) {
++        const u64 len = std::min(CHUNK, size - std::min(size, off));
++        buf.assign(static_cast<std::size_t>(len), 0);
++        f.seekg(static_cast<std::streamoff>(off), std::ios::beg);
++        f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(len));
++        hash = hash * 0x100000001B3ULL ^ Common::ComputeHash64(buf.data(), buf.size());
++    }
++    out.program_id = program_id;
++    out.size = size;
++    out.fingerprint = hash;
++    return true;
++}
++
++bool Netplay::Host(u16 port, const std::string& nick, const RomInfo& rom, u32 delay,
++                   bool together, std::string& error) {
++    Leave();
++    if (enet_initialize() != 0) {
++        error = "Impossible d'initialiser le réseau (ENet).";
++        return false;
++    }
++    ENetAddress address{};
++    address.host = ENET_HOST_ANY;
++    address.port = port;
++    ENetHost* host = enet_host_create(&address, 4, 1, 0, 0);
++    if (!host) {
++        enet_deinitialize();
++        error = fmt::format("Impossible d'ouvrir le port {} (déjà utilisé ?).", port);
++        return false;
++    }
++    host->maximumPacketSize = 512 * 1024 * 1024;
++    enet_host = host;
++    nickname = nick;
++    rom_info = rom;
++    start_together = together;
++    input_delay = std::clamp<u32>(delay, 2, 120);
++    role = Role::Host;
++    stop_thread = false;
++    net_thread = std::thread([this] { NetworkLoop(); });
++    LOG_INFO(Network, "Coop: hosting on port {} with input delay {}", port, input_delay.load());
++    return true;
++}
++
++bool Netplay::Join(const std::string& address_str, u16 port, const std::string& nick,
++                   const RomInfo& rom, std::string& error) {
++    Leave();
++    if (enet_initialize() != 0) {
++        error = "Impossible d'initialiser le réseau (ENet).";
++        return false;
++    }
++    ENetHost* host = enet_host_create(nullptr, 1, 1, 0, 0);
++    if (!host) {
++        enet_deinitialize();
++        error = "Impossible de créer la connexion.";
++        return false;
++    }
++    ENetAddress address{};
++    if (enet_address_set_host(&address, address_str.c_str()) != 0) {
++        enet_host_destroy(host);
++        enet_deinitialize();
++        error = fmt::format("Adresse introuvable : {}", address_str);
++        return false;
++    }
++    address.port = port;
++    ENetPeer* peer = enet_host_connect(host, &address, 1, 0);
++    if (!peer) {
++        enet_host_destroy(host);
++        enet_deinitialize();
++        error = "Impossible de lancer la connexion.";
++        return false;
++    }
++    host->maximumPacketSize = 512 * 1024 * 1024;
++    enet_host = host;
++    nickname = nick;
++    rom_info = rom;
++    role = Role::Client;
++    stop_thread = false;
++    net_thread = std::thread([this] { NetworkLoop(); });
++    LOG_INFO(Network, "Coop: connecting to {}:{}", address_str, port);
++    return true;
++}
++
++void Netplay::StopThread() {
++    if (net_thread.joinable()) {
++        stop_thread = true;
++        net_thread.join();
++    }
++    if (enet_host) {
++        enet_host_destroy(static_cast<ENetHost*>(enet_host));
++        enet_host = nullptr;
++        enet_deinitialize();
++    }
++    enet_peer = nullptr;
++}
++
++void Netplay::Leave() {
++    if (role.load() == Role::None && !net_thread.joinable()) {
++        return;
++    }
++    armed = false;
++    connected = false;
++    in_cv.notify_all();
++    StopThread();
++    role = Role::None;
++    stalled = false;
++    desynced = false;
++    ping_ms = 0;
++    frame_counter = 0;
++    hashes_matched = 0;
++    mode = Mode::Free;
++    sync_requested = false;
++    free_requested = false;
++    incoming_sync = false;
++    active_epoch = 0;
++    ready_epoch = 0;
++    {
++        std::scoped_lock lock{in_mutex};
++        remote_inputs.clear();
++        remote_hashes.clear();
++        local_hashes.clear();
++    }
++    {
++        std::scoped_lock lock{out_mutex};
++        outgoing.clear();
++    }
++    {
++        std::scoped_lock lock{session_mutex};
++        session.reset();
++        pending_state.reset();
++        peer_name.clear();
++    }
++    LOG_INFO(Network, "Coop: session closed");
++}
++
++std::optional<NetplaySession> Netplay::GetSession() {
++    std::scoped_lock lock{session_mutex};
++    return session;
++}
++
++void Netplay::Send(std::vector<u8> packet) {
++    std::scoped_lock lock{out_mutex};
++    outgoing.push_back(std::move(packet));
++}
++
++void Netplay::NetworkLoop() {
++    ENetHost* host = static_cast<ENetHost*>(enet_host);
++    const auto start = std::chrono::steady_clock::now();
++    bool ever_connected = false;
++    bool bye_sent = false;
++
++    auto send_now = [&](const std::vector<u8>& data) {
++        ENetPeer* peer = static_cast<ENetPeer*>(enet_peer);
++        if (!peer) {
++            return;
++        }
++        ENetPacket* packet =
++            enet_packet_create(data.data(), data.size(), ENET_PACKET_FLAG_RELIABLE);
++        enet_peer_send(peer, 0, packet);
++    };
++
++    while (!stop_thread) {
++        {
++            std::deque<std::vector<u8>> pending;
++            {
++                std::scoped_lock lock{out_mutex};
++                pending.swap(outgoing);
++            }
++            for (const auto& p : pending) {
++                send_now(p);
++            }
++        }
++        enet_host_flush(host);
++
++        ENetEvent event;
++        int r = enet_host_service(host, &event, 1);
++        if (r < 0) {
++            LOG_ERROR(Network, "Coop net: enet_host_service failed");
++        }
++        while (r > 0) {
++            if (event.type != ENET_EVENT_TYPE_RECEIVE) {
++                LOG_DEBUG(Network, "Coop net: event {}", static_cast<int>(event.type));
++            }
++            switch (event.type) {
++            case ENET_EVENT_TYPE_CONNECT:
++                if (enet_peer && enet_peer != event.peer) {
++                    // Only one other player is allowed
++                    enet_peer_disconnect_now(event.peer, 0);
++                    break;
++                }
++                enet_peer = event.peer;
++                enet_peer_timeout(event.peer, 0, 10000, 20000);
++                connected = true;
++                ever_connected = true;
++                if (role.load() == Role::Client) {
++                    Writer w;
++                    w.U8(PKT_HELLO);
++                    w.U32(MAGIC);
++                    w.U32(PROTOCOL_VERSION);
++                    w.U64(rom_info.program_id);
++                    w.U64(rom_info.size);
++                    w.U64(rom_info.fingerprint);
++                    w.Str(nickname);
++                    send_now(w.buf);
++                    Emit(Event::Info, "Connecté à l'hôte, préparation de la session...");
++                } else {
++                    Emit(Event::Info, "Un joueur se connecte...");
++                }
++                break;
++            case ENET_EVENT_TYPE_RECEIVE:
++                if (event.peer == enet_peer) {
++                    HandlePacket(event.packet->data, event.packet->dataLength);
++                }
++                enet_packet_destroy(event.packet);
++                break;
++            case ENET_EVENT_TYPE_DISCONNECT:
++                if (event.peer == enet_peer) {
++                    enet_peer = nullptr;
++                    const bool was_connected = connected.exchange(false);
++                    in_cv.notify_all();
++                    if (was_connected) {
++                        Emit(Event::Disconnected, "L'autre joueur s'est déconnecté.");
++                    }
++                }
++                break;
++            default:
++                break;
++            }
++            r = enet_host_check_events(host, &event);
++        }
++
++        if (enet_peer) {
++            ping_ms = static_cast<ENetPeer*>(enet_peer)->roundTripTime;
++        }
++        {
++            static thread_local auto last_stats = std::chrono::steady_clock::now();
++            const auto now_stats = std::chrono::steady_clock::now();
++            if (now_stats - last_stats > std::chrono::seconds(2)) {
++                last_stats = now_stats;
++                LOG_DEBUG(Network, "Coop net: sent={} recv={} peer={} connected={}",
++                          host->totalSentPackets, host->totalReceivedPackets,
++                          enet_peer != nullptr, connected.load());
++            }
++        }
++        if (role.load() == Role::Client && !ever_connected &&
++            std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) {
++            Emit(Event::Error, "Impossible de joindre l'hôte (adresse, port ou pare-feu).");
++            ever_connected = true; // report once
++        }
++    }
++
++    // Tell the other side we leave
++    if (enet_peer && !bye_sent) {
++        Writer w;
++        w.U8(PKT_BYE);
++        send_now(w.buf);
++        enet_host_flush(host);
++        enet_peer_disconnect(static_cast<ENetPeer*>(enet_peer), 0);
++        ENetEvent event;
++        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
++        while (std::chrono::steady_clock::now() < until && enet_host_service(host, &event, 20) >= 0) {
++            if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
++                break;
++            }
++            if (event.type == ENET_EVENT_TYPE_RECEIVE) {
++                enet_packet_destroy(event.packet);
++            }
++        }
++    }
++}
++
++void Netplay::HandlePacket(const u8* data, std::size_t size) {
++    Reader r(data, size);
++    const u8 type = r.U8();
++    switch (type) {
++    case PKT_HELLO: {
++        if (role.load() != Role::Host) {
++            return;
++        }
++        const u32 magic = r.U32();
++        const u32 version = r.U32();
++        RomInfo theirs;
++        theirs.program_id = r.U64();
++        theirs.size = r.U64();
++        theirs.fingerprint = r.U64();
++        const std::string their_name = r.Str();
++        std::string reason;
++        if (!r.ok || magic != MAGIC) {
++            reason = "Message invalide.";
++        } else if (version != PROTOCOL_VERSION) {
++            reason = "Versions différentes de l'application : mettez-vous à jour tous les deux.";
++        } else if (theirs.program_id != rom_info.program_id) {
++            reason = "Ce n'est pas le même jeu que l'hôte.";
++        } else if (theirs.size != rom_info.size || theirs.fingerprint != rom_info.fingerprint) {
++            reason = "Votre ROM est différente de celle de l'hôte (version ou dump différent).";
++        }
++        NetplaySession built;
++        if (reason.empty() && !BuildHostSession(built, reason)) {
++            if (reason.empty()) {
++                reason = "L'hôte n'a pas pu préparer la session.";
++            }
++        }
++        ENetPeer* peer = static_cast<ENetPeer*>(enet_peer);
++        if (!reason.empty()) {
++            Writer w;
++            w.U8(PKT_REJECT);
++            w.Str(reason);
++            ENetPacket* packet =
++                enet_packet_create(w.buf.data(), w.buf.size(), ENET_PACKET_FLAG_RELIABLE);
++            enet_peer_send(peer, 0, packet);
++            enet_host_flush(static_cast<ENetHost*>(enet_host));
++            enet_peer_disconnect_later(peer, 0);
++            Emit(Event::Info, "Connexion refusée : " + reason);
++            return;
++        }
++        Writer w;
++        w.U8(PKT_WELCOME);
++        w.U32(built.input_delay);
++        w.U64(built.init_time);
++        w.U64(static_cast<u64>(built.init_ticks));
++        const auto& s = built.settings;
++        w.U32(static_cast<u32>(s.cpu_clock_percentage));
++        w.U8(s.is_new_3ds);
++        w.U8(s.lle_applets);
++        w.U32(static_cast<u32>(s.region_value));
++        w.U32(s.audio_emulation);
++        w.U8(s.enable_required_online_lle_modules);
++        w.U8(s.delay_start_for_lle_modules);
++        w.U32(static_cast<u32>(s.lle_modules.size()));
++        for (const auto& [name, on] : s.lle_modules) {
++            w.Str(name);
++            w.U8(on);
++        }
++        w.U32(static_cast<u32>(built.sync_roots.size()));
++        for (const auto& root : built.sync_roots) {
++            w.Str(root);
++        }
++        w.U32(static_cast<u32>(built.files.size()));
++        for (const auto& file : built.files) {
++            w.Str(file.path);
++            w.Bytes(file.data);
++        }
++        w.Str(nickname);
++        w.U8(built.start_together ? 1 : 0);
++        ENetPacket* packet =
++            enet_packet_create(w.buf.data(), w.buf.size(), ENET_PACKET_FLAG_RELIABLE);
++        enet_peer_send(peer, 0, packet);
++        enet_host_flush(static_cast<ENetHost*>(enet_host));
++
++        built.files.clear();
++        built.peer_name = their_name;
++        {
++            std::scoped_lock lock{session_mutex};
++            session = std::move(built);
++            peer_name = their_name;
++        }
++        Emit(Event::PeerConnected, their_name + " a rejoint la partie.");
++        Emit(Event::SessionReady, "Lancement de la partie en coop...");
++        return;
++    }
++    case PKT_WELCOME: {
++        if (role.load() != Role::Client) {
++            return;
++        }
++        NetplaySession s;
++        s.input_delay = r.U32();
++        s.init_time = r.U64();
++        s.init_ticks = static_cast<s64>(r.U64());
++        s.settings.cpu_clock_percentage = static_cast<s32>(r.U32());
++        s.settings.is_new_3ds = r.U8() != 0;
++        s.settings.lle_applets = r.U8() != 0;
++        s.settings.region_value = static_cast<s32>(r.U32());
++        s.settings.audio_emulation = r.U32();
++        s.settings.enable_required_online_lle_modules = r.U8() != 0;
++        s.settings.delay_start_for_lle_modules = r.U8() != 0;
++        const u32 module_count = r.U32();
++        for (u32 i = 0; i < module_count && r.ok && i < 1024; ++i) {
++            std::string name = r.Str();
++            const bool on = r.U8() != 0;
++            s.settings.lle_modules.emplace_back(std::move(name), on);
++        }
++        const u32 root_count = r.U32();
++        for (u32 i = 0; i < root_count && r.ok && i < 64; ++i) {
++            s.sync_roots.push_back(r.Str());
++        }
++        const u32 file_count = r.U32();
++        for (u32 i = 0; i < file_count && r.ok && i < 100000; ++i) {
++            NetplayFile file;
++            file.path = r.Str();
++            file.data = r.Bytes();
++            s.files.push_back(std::move(file));
++        }
++        s.peer_name = r.Str();
++        s.start_together = r.U8() != 0;
++        if (!r.ok || s.input_delay < 2 || s.input_delay > 120) {
++            Emit(Event::Error, "Données de session invalides reçues de l'hôte.");
++            return;
++        }
++        input_delay = s.input_delay;
++        {
++            std::scoped_lock lock{session_mutex};
++            peer_name = s.peer_name;
++            session = std::move(s);
++        }
++        Emit(Event::SessionReady, "Session prête, lancement de la partie...");
++        return;
++    }
++    case PKT_REJECT: {
++        const std::string reason = r.Str();
++        Emit(Event::Error, "L'hôte a refusé la connexion : " + reason);
++        return;
++    }
++    case PKT_INPUT: {
++        const u32 epoch = r.U32();
++        const u64 frame = r.U64();
++        const NetplayInput in = ReadInput(r);
++        if (!r.ok || epoch != active_epoch.load()) {
++            return;
++        }
++        {
++            std::scoped_lock lock{in_mutex};
++            remote_inputs[frame] = in;
++        }
++        in_cv.notify_all();
++        return;
++    }
++    case PKT_HASH: {
++        const u32 epoch = r.U32();
++        const u64 frame = r.U64();
++        const u64 hash = r.U64();
++        if (!r.ok || epoch != active_epoch.load()) {
++            return;
++        }
++        bool mismatch = false;
++        {
++            std::scoped_lock lock{in_mutex};
++            auto it = local_hashes.find(frame);
++            if (it != local_hashes.end()) {
++                mismatch = it->second != hash;
++                if (!mismatch) {
++                    ++hashes_matched;
++                }
++                local_hashes.erase(it);
++            } else {
++                remote_hashes[frame] = hash;
++            }
++        }
++        if (mismatch && !desynced.exchange(true)) {
++            Emit(Event::Desync, fmt::format("Désynchronisation détectée (tick {}).", frame));
++        }
++        return;
++    }
++    case PKT_SYNC_STATE: {
++        PendingState ps;
++        ps.epoch = r.U32();
++        const u32 root_count = r.U32();
++        for (u32 i = 0; i < root_count && r.ok && i < 64; ++i) {
++            ps.roots.push_back(r.Str());
++        }
++        const u32 file_count = r.U32();
++        for (u32 i = 0; i < file_count && r.ok && i < 100000; ++i) {
++            NetplayFile file;
++            file.path = r.Str();
++            file.data = r.Bytes();
++            ps.files.push_back(std::move(file));
++        }
++        ps.state = r.Bytes();
++        if (!r.ok || ps.state.empty()) {
++            Emit(Event::Info, "Partie reçue invalide, synchro ignorée.");
++            return;
++        }
++        if (role.load() == Role::Host && mode.load() == Mode::Syncing) {
++            // Both asked at the same time: the host's game wins
++            return;
++        }
++        {
++            std::scoped_lock lock{session_mutex};
++            pending_state = std::move(ps);
++        }
++        incoming_sync = true;
++        in_cv.notify_all();
++        Emit(Event::Info, "Partie de l'ami reçue, téléportation...");
++        return;
++    }
++    case PKT_SYNC_READY: {
++        const u32 epoch = r.U32();
++        if (r.ok) {
++            ready_epoch = epoch;
++            in_cv.notify_all();
++        }
++        return;
++    }
++    case PKT_FREE: {
++        const u32 epoch = r.U32();
++        if (r.ok && epoch == active_epoch.load() && mode.load() == Mode::Together) {
++            armed = false;
++            stalled = false;
++            mode = Mode::Free;
++            in_cv.notify_all();
++            Emit(Event::Info, "Mode libre : chacun continue sa partie.");
++        }
++        return;
++    }
++    case PKT_BYE:
++        Emit(Event::Info, "L'autre joueur quitte la session.");
++        return;
++    default:
++        return;
++    }
++}
++
++bool Netplay::BuildHostSession(NetplaySession& s, std::string& error) {
++    s.input_delay = input_delay;
++    s.start_together = start_together;
++    s.init_time = static_cast<u64>(std::time(nullptr));
++    s.init_ticks = static_cast<s64>((s.init_time * 2654435761ULL) & 0xFFFFFFFFULL);
++    auto& v = Settings::values;
++    s.settings.cpu_clock_percentage = v.cpu_clock_percentage.GetValue();
++    s.settings.is_new_3ds = v.is_new_3ds.GetValue();
++    s.settings.lle_applets = v.lle_applets.GetValue();
++    s.settings.region_value = v.region_value.GetValue();
++    s.settings.audio_emulation = static_cast<u32>(v.audio_emulation.GetValue());
++    s.settings.enable_required_online_lle_modules =
++        v.enable_required_online_lle_modules.GetValue();
++    s.settings.delay_start_for_lle_modules = v.delay_start_for_lle_modules.GetValue();
++    for (const auto& [name, on] : v.lle_modules) {
++        s.settings.lle_modules.emplace_back(name, on);
++    }
++    std::sort(s.settings.lle_modules.begin(), s.settings.lle_modules.end());
++
++    const u32 high = static_cast<u32>(rom_info.program_id >> 32);
++    const u32 low = static_cast<u32>(rom_info.program_id & 0xFFFFFFFF);
++    const std::string sd_base = fmt::format("sdmc:Nintendo 3DS/{}/{}/", ZERO_ID, ZERO_ID);
++    if (!s.start_together) {
++        // Free start: everybody keeps his own save, nothing to send
++        LOG_INFO(Network, "Coop: free start, no save data sent");
++        return true;
++    }
++    s.sync_roots = {
++        "nand:data",
++        sd_base + fmt::format("title/{:08x}/{:08x}", high, low),
++        sd_base + "extdata",
++        "sysdata:mcu.dat",
++    };
++
++    std::size_t total = 0;
++    for (const auto& root : s.sync_roots) {
++        fs::path root_path;
++        if (!ResolveSyncPath(root, root_path)) {
++            error = "Chemin de sauvegarde invalide.";
++            return false;
++        }
++        std::error_code ec;
++        if (!fs::exists(root_path, ec)) {
++            continue;
++        }
++        auto add_file = [&](const fs::path& p, const std::string& spec) -> bool {
++            NetplayFile file;
++            file.path = spec;
++            if (!ReadWholeFile(p, file.data)) {
++                error = "Lecture impossible : " + FromPath(p);
++                return false;
++            }
++            total += file.data.size();
++            if (total > MAX_SYNC_BYTES) {
++                error = "Les données de sauvegarde à envoyer sont trop grosses (> 48 Mo).";
++                return false;
++            }
++            s.files.push_back(std::move(file));
++            return true;
++        };
++        if (fs::is_regular_file(root_path, ec)) {
++            if (!add_file(root_path, root)) {
++                return false;
++            }
++            continue;
++        }
++        for (auto it = fs::recursive_directory_iterator(root_path, ec);
++             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
++            if (!it->is_regular_file(ec)) {
++                continue;
++            }
++            const std::string rel = FromPath(fs::relative(it->path(), root_path, ec));
++            if (ec || rel.empty()) {
++                continue;
++            }
++            if (!add_file(it->path(), root + "/" + rel)) {
++                return false;
++            }
++        }
++    }
++    LOG_INFO(Network, "Coop: session built, {} files, {} bytes", s.files.size(), total);
++    return true;
++}
++
++bool Netplay::ApplySessionFiles(const NetplaySession& s, std::string& error) {
++    return WriteSyncFiles(s.sync_roots, s.files, true, error);
++}
++
++bool Netplay::WriteSyncFiles(const std::vector<std::string>& roots,
++                             const std::vector<NetplayFile>& files, bool wipe_roots,
++                             std::string& error) {
++    if (roots.empty()) {
++        return true;
++    }
++    for (const auto& root : roots) {
++        if (!IsAllowedRoot(root)) {
++            error = "Chemin refusé envoyé par l'autre joueur : " + root;
++            return false;
++        }
++    }
++    for (const auto& file : files) {
++        fs::path p;
++        if (!IsInsideRoots(file.path, roots) || !ResolveSyncPath(file.path, p)) {
++            error = "Fichier refusé envoyé par l'autre joueur : " + file.path;
++            return false;
++        }
++    }
++
++    // Back up the local data first
++    char stamp[32];
++    const std::time_t now = std::time(nullptr);
++    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&now));
++    const fs::path backup =
++        ToPath(FileUtil::GetUserPath(FileUtil::UserPath::UserDir)) / "coop_backup" / stamp;
++    std::error_code ec;
++    std::vector<fs::path> existing;
++    for (const auto& root : roots) {
++        fs::path root_path;
++        ResolveSyncPath(root, root_path);
++        if (!fs::exists(root_path, ec)) {
++            continue;
++        }
++        std::string safe = root;
++        std::replace(safe.begin(), safe.end(), ':', '_');
++        const fs::path dest = backup / ToPath(safe);
++        fs::create_directories(dest.parent_path(), ec);
++        fs::copy(root_path, dest, fs::copy_options::recursive | fs::copy_options::overwrite_existing,
++                 ec);
++        if (ec) {
++            error = "Sauvegarde de tes données impossible : " + ec.message();
++            return false;
++        }
++        if (wipe_roots) {
++            fs::remove_all(root_path, ec);
++            if (ec) {
++                error = "Impossible de remplacer tes données : " + ec.message();
++                return false;
++            }
++        } else if (fs::is_directory(root_path, ec)) {
++            for (auto it = fs::recursive_directory_iterator(root_path, ec);
++                 !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
++                if (it->is_regular_file(ec)) {
++                    existing.push_back(it->path());
++                }
++            }
++        } else {
++            existing.push_back(root_path);
++        }
++    }
++    std::vector<fs::path> written;
++    for (const auto& file : files) {
++        fs::path p;
++        ResolveSyncPath(file.path, p);
++        fs::create_directories(p.parent_path(), ec);
++        std::ofstream out(p, std::ios::binary | std::ios::trunc);
++        if (!out) {
++            error = "Écriture impossible : " + FromPath(p);
++            return false;
++        }
++        out.write(reinterpret_cast<const char*>(file.data.data()),
++                  static_cast<std::streamsize>(file.data.size()));
++        if (!out) {
++            error = "Écriture impossible : " + FromPath(p);
++            return false;
++        }
++        written.push_back(p.lexically_normal());
++    }
++    // Files the other player does not have are removed (in place mode)
++    for (const auto& old : existing) {
++        const auto norm = old.lexically_normal();
++        if (std::find(written.begin(), written.end(), norm) == written.end()) {
++            fs::remove(old, ec);
++        }
++    }
++    LOG_INFO(Network, "Coop: wrote {} synced files, backup in {}", files.size(), FromPath(backup));
++    return true;
++}
++
++bool Netplay::CollectFiles(const std::vector<std::string>& roots, std::vector<NetplayFile>& files,
++                           std::string& error) {
++    std::size_t total = 0;
++    for (const auto& root : roots) {
++        fs::path root_path;
++        if (!ResolveSyncPath(root, root_path)) {
++            error = "Chemin de sauvegarde invalide.";
++            return false;
++        }
++        std::error_code ec;
++        if (!fs::exists(root_path, ec)) {
++            continue;
++        }
++        auto add_file = [&](const fs::path& p, const std::string& spec) -> bool {
++            NetplayFile file;
++            file.path = spec;
++            if (!ReadWholeFile(p, file.data)) {
++                error = "Lecture impossible : " + FromPath(p);
++                return false;
++            }
++            total += file.data.size();
++            if (total > MAX_SYNC_BYTES) {
++                error = "Les données de sauvegarde à envoyer sont trop grosses (> 48 Mo).";
++                return false;
++            }
++            files.push_back(std::move(file));
++            return true;
++        };
++        if (fs::is_regular_file(root_path, ec)) {
++            if (!add_file(root_path, root)) {
++                return false;
++            }
++            continue;
++        }
++        for (auto it = fs::recursive_directory_iterator(root_path, ec);
++             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
++            if (!it->is_regular_file(ec)) {
++                continue;
++            }
++            const std::string rel = FromPath(fs::relative(it->path(), root_path, ec));
++            if (ec || rel.empty()) {
++                continue;
++            }
++            if (!add_file(it->path(), root + "/" + rel)) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++bool Netplay::HandleFrameBoundary(System& system) {
++    if (!deterministic.load() || role.load() == Role::None) {
++        return false;
++    }
++    bool has_pending = false;
++    {
++        std::scoped_lock lock{session_mutex};
++        has_pending = pending_state.has_value();
++    }
++    if (has_pending) {
++        return LoadReceivedState(system);
++    }
++    if (free_requested.exchange(false)) {
++        RequestFree();
++    }
++    if (sync_requested.exchange(false) && connected.load()) {
++        return CaptureAndSendState(system);
++    }
++    return false;
++}
++
++bool Netplay::CaptureAndSendState(System& system) {
++    armed = false;
++    stalled = false;
++    mode = Mode::Syncing;
++    Emit(Event::Info, "Envoi de ta partie à l'ami...");
++
++    std::vector<u8> state;
++    try {
++        state = system.SaveStateBuffer();
++    } catch (const std::exception& e) {
++        LOG_ERROR(Network, "Coop: save state failed: {}", e.what());
++    }
++    // Load it back so that both players continue from exactly the same state
++    if (state.empty() || !system.LoadStateBuffer(state)) {
++        mode = Mode::Free;
++        Emit(Event::Info, "Impossible de capturer la partie, synchro annulée.");
++        return true;
++    }
++
++    const u32 high = static_cast<u32>(rom_info.program_id >> 32);
++    const u32 low = static_cast<u32>(rom_info.program_id & 0xFFFFFFFF);
++    const std::string sd_base = fmt::format("sdmc:Nintendo 3DS/{}/{}/", ZERO_ID, ZERO_ID);
++    const std::vector<std::string> roots = {
++        sd_base + fmt::format("title/{:08x}/{:08x}", high, low),
++        sd_base + "extdata",
++    };
++    std::vector<NetplayFile> files;
++    std::string error;
++    if (!CollectFiles(roots, files, error)) {
++        mode = Mode::Free;
++        Emit(Event::Info, "Synchro annulée : " + error);
++        return true;
++    }
++
++    const u32 epoch = std::max(active_epoch.load(), ready_epoch.load()) + 1;
++    {
++        std::scoped_lock lock{in_mutex};
++        remote_inputs.clear();
++        remote_hashes.clear();
++        local_hashes.clear();
++    }
++    active_epoch = epoch;
++
++    Writer w;
++    w.U8(PKT_SYNC_STATE);
++    w.U32(epoch);
++    w.U32(static_cast<u32>(roots.size()));
++    for (const auto& root : roots) {
++        w.Str(root);
++    }
++    w.U32(static_cast<u32>(files.size()));
++    for (const auto& file : files) {
++        w.Str(file.path);
++        w.Bytes(file.data);
++    }
++    w.Bytes(state);
++    LOG_INFO(Network, "Coop: sending state epoch {} ({} bytes)", epoch, w.buf.size());
++    Send(std::move(w.buf));
++
++    const auto start = std::chrono::steady_clock::now();
++    while (ready_epoch.load() != epoch) {
++        if (!connected.load()) {
++            mode = Mode::Free;
++            Emit(Event::Info, "Synchro annulée : l'ami s'est déconnecté.");
++            return true;
++        }
++        if (role.load() == Role::Client) {
++            std::scoped_lock lock{session_mutex};
++            if (pending_state) {
++                // The host asked at the same time: its game wins
++                mode = Mode::Free;
++                return true;
++            }
++        }
++        if (std::chrono::steady_clock::now() - start > std::chrono::seconds(180)) {
++            mode = Mode::Free;
++            Emit(Event::Info, "Synchro annulée : l'ami n'a pas répondu.");
++            return true;
++        }
++        std::unique_lock lock{in_mutex};
++        in_cv.wait_for(lock, std::chrono::milliseconds(10));
++    }
++    ArmLockstep(epoch);
++    Emit(Event::Info, "Ton ami t'a rejoint : vous jouez ensemble !");
++    return true;
++}
++
++bool Netplay::LoadReceivedState(System& system) {
++    PendingState ps;
++    {
++        std::scoped_lock lock{session_mutex};
++        if (!pending_state) {
++            return false;
++        }
++        ps = std::move(*pending_state);
++        pending_state.reset();
++    }
++    incoming_sync = false;
++    sync_requested = false;
++    armed = false;
++    stalled = false;
++    mode = Mode::Syncing;
++
++    std::string error;
++    if (!WriteSyncFiles(ps.roots, ps.files, false, error)) {
++        mode = Mode::Free;
++        Emit(Event::Info, "Synchro impossible : " + error);
++        return true;
++    }
++    bool loaded = false;
++    try {
++        loaded = system.LoadStateBuffer(std::move(ps.state));
++    } catch (const std::exception& e) {
++        LOG_ERROR(Network, "Coop: load state failed: {}", e.what());
++    }
++    if (!loaded) {
++        mode = Mode::Free;
++        Emit(Event::Info, "Synchro impossible : la partie reçue n'a pas pu être chargée.");
++        return true;
++    }
++    {
++        std::scoped_lock lock{in_mutex};
++        remote_inputs.clear();
++        remote_hashes.clear();
++        local_hashes.clear();
++    }
++    ArmLockstep(ps.epoch);
++    Writer w;
++    w.U8(PKT_SYNC_READY);
++    w.U32(ps.epoch);
++    Send(std::move(w.buf));
++    Emit(Event::Info, "Tu as rejoint la partie de ton ami : vous jouez ensemble !");
++    return true;
++}
++
++void Netplay::ApplySessionSettings(const NetplaySession& s) {
++    auto& v = Settings::values;
++    if (!settings_applied) {
++        delete saved;
++        saved = new Saved{
++            v.init_clock.GetValue(),
++            v.init_time.GetValue(),
++            v.init_time_offset.GetValue(),
++            v.init_ticks_type.GetValue(),
++            v.init_ticks_override.GetValue(),
++            v.deterministic_async_operations.GetValue(),
++            v.async_fs_operations.GetValue(),
++            v.battery_state_source.GetValue(),
++            v.battery_charging.GetValue(),
++            v.battery_level.GetValue(),
++            v.steps_per_hour.GetValue(),
++            v.plugin_loader_enabled.GetValue(),
++            v.simulate_3ds_gpu_timings.GetValue(),
++            v.delay_game_render_thread_us.GetValue(),
++            v.input_type.GetValue(),
++            v.camera_name,
++            v.use_cpu_jit.GetValue(),
++            v.cpu_clock_percentage.GetValue(),
++            v.is_new_3ds.GetValue(),
++            v.lle_applets.GetValue(),
++            v.region_value.GetValue(),
++            v.audio_emulation.GetValue(),
++            v.enable_required_online_lle_modules.GetValue(),
++            v.delay_start_for_lle_modules.GetValue(),
++            v.lle_modules,
++        };
++    }
++    v.init_clock.SetValue(Settings::InitClock::FixedTime);
++    v.init_time.SetValue(s.init_time);
++    v.init_time_offset.SetValue(0);
++    v.init_ticks_type.SetValue(Settings::InitTicks::Fixed);
++    v.init_ticks_override.SetValue(s.init_ticks);
++    v.deterministic_async_operations.SetValue(true);
++    v.async_fs_operations.SetValue(false);
++    v.battery_state_source.SetValue(Settings::BatteryLevelSource::Fixed);
++    v.battery_charging.SetValue(true);
++    v.battery_level.SetValue(4);
++    v.steps_per_hour.SetValue(0);
++    v.plugin_loader_enabled.SetValue(false);
++    v.simulate_3ds_gpu_timings.SetValue(false);
++    v.delay_game_render_thread_us.SetValue(0);
++    v.input_type.SetValue(AudioCore::InputType::Null);
++    for (auto& cam : v.camera_name) {
++        cam = "blank";
++    }
++    v.use_cpu_jit.SetValue(true);
++    v.cpu_clock_percentage.SetValue(s.settings.cpu_clock_percentage);
++    v.is_new_3ds.SetValue(s.settings.is_new_3ds);
++    v.lle_applets.SetValue(s.settings.lle_applets);
++    v.region_value.SetValue(s.settings.region_value);
++    v.audio_emulation.SetValue(static_cast<Settings::AudioEmulation>(s.settings.audio_emulation));
++    v.enable_required_online_lle_modules.SetValue(s.settings.enable_required_online_lle_modules);
++    v.delay_start_for_lle_modules.SetValue(s.settings.delay_start_for_lle_modules);
++    v.lle_modules.clear();
++    for (const auto& [name, on] : s.settings.lle_modules) {
++        v.lle_modules[name] = on;
++    }
++    settings_applied = true;
++    deterministic = true;
++    LOG_INFO(Network, "Coop: deterministic settings applied (init_time={}, delay={})",
++             s.init_time, s.input_delay);
++}
++
++void Netplay::RestoreSettings() {
++    if (!settings_applied || !saved) {
++        settings_applied = false;
++        deterministic = false;
++        return;
++    }
++    auto& v = Settings::values;
++    const Saved& o = *saved;
++    v.init_clock.SetValue(o.init_clock);
++    v.init_time.SetValue(o.init_time);
++    v.init_time_offset.SetValue(o.init_time_offset);
++    v.init_ticks_type.SetValue(o.init_ticks_type);
++    v.init_ticks_override.SetValue(o.init_ticks_override);
++    v.deterministic_async_operations.SetValue(o.deterministic_async_operations);
++    v.async_fs_operations.SetValue(o.async_fs_operations);
++    v.battery_state_source.SetValue(o.battery_state_source);
++    v.battery_charging.SetValue(o.battery_charging);
++    v.battery_level.SetValue(o.battery_level);
++    v.steps_per_hour.SetValue(o.steps_per_hour);
++    v.plugin_loader_enabled.SetValue(o.plugin_loader_enabled);
++    v.simulate_3ds_gpu_timings.SetValue(o.simulate_3ds_gpu_timings);
++    v.delay_game_render_thread_us.SetValue(o.delay_game_render_thread_us);
++    v.input_type.SetValue(o.input_type);
++    v.camera_name = o.camera_name;
++    v.use_cpu_jit.SetValue(o.use_cpu_jit);
++    v.cpu_clock_percentage.SetValue(o.cpu_clock_percentage);
++    v.is_new_3ds.SetValue(o.is_new_3ds);
++    v.lle_applets.SetValue(o.lle_applets);
++    v.region_value.SetValue(o.region_value);
++    v.audio_emulation.SetValue(o.audio_emulation);
++    v.enable_required_online_lle_modules.SetValue(o.enable_required_online_lle_modules);
++    v.delay_start_for_lle_modules.SetValue(o.delay_start_for_lle_modules);
++    v.lle_modules = o.lle_modules;
++    settings_applied = false;
++    deterministic = false;
++    LOG_INFO(Network, "Coop: settings restored");
++}
++
++void Netplay::StartSessionGame() {
++    bool together = true;
++    {
++        std::scoped_lock lock{session_mutex};
++        if (session) {
++            together = session->start_together;
++        }
++    }
++    active_epoch = 1;
++    if (together) {
++        ArmLockstep(1);
++    } else {
++        armed = false;
++        mode = Mode::Free;
++        LOG_INFO(Network, "Coop: session starts in free mode");
++    }
++}
++
++void Netplay::RequestSync() {
++    if (role.load() != Role::None && connected.load()) {
++        sync_requested = true;
++    }
++}
++
++void Netplay::RequestFree() {
++    if (mode.load() != Mode::Together) {
++        return;
++    }
++    Writer w;
++    w.U8(PKT_FREE);
++    w.U32(active_epoch.load());
++    Send(std::move(w.buf));
++    armed = false;
++    stalled = false;
++    mode = Mode::Free;
++    in_cv.notify_all();
++    Emit(Event::Info, "Mode libre : chacun continue sa partie.");
++}
++
++void Netplay::ArmLockstep(u32 epoch) {
++    active_epoch = epoch;
++    mode = Mode::Together;
++    local_queue.clear();
++    touch_queue[0].clear();
++    touch_queue[1].clear();
++    touch_recording[0] = touch_recording[1] = false;
++    touch_owner = -1;
++    for (u32 i = 0; i < input_delay.load(); ++i) {
++        local_queue.push_back(NetplayInput{});
++    }
++    rolling_hash = 0;
++    test_rng = role.load() == Role::Host ? 0x9E3779B97F4A7C15ULL : 0xD1B54A32D192ED03ULL;
++    test_hold = 0;
++    test_current = {};
++    frame_counter = 0;
++    stalled = false;
++    desynced = false;
++    armed = true;
++    LOG_INFO(Network, "Coop: lockstep armed (epoch {}, delay {} ticks)", epoch, input_delay.load());
++}
++
++NetplayInput Netplay::MakeTestInput() {
++    if (test_hold == 0) {
++        test_rng = test_rng * 6364136223846793005ULL + 1442695040888963407ULL;
++        const u32 r = static_cast<u32>(test_rng >> 33);
++        test_current = {};
++        const u32 pick = r % 100;
++        if (pick < 35) {
++            // nothing
++        } else if (pick < 60) {
++            test_current.buttons = 1u << 0; // A
++        } else if (pick < 68) {
++            test_current.buttons = 1u << 1; // B
++        } else if (pick < 72) {
++            test_current.buttons = 1u << 3; // Start
++        } else if (pick < 88) {
++            static constexpr u32 dirs[4] = {1u << 4, 1u << 5, 1u << 6, 1u << 7};
++            test_current.buttons = dirs[(r >> 8) % 4];
++        } else {
++            test_current.touch = 1;
++            test_current.touch_x = static_cast<u16>((r >> 4) % 320);
++            test_current.touch_y = static_cast<u16>((r >> 13) % 240);
++        }
++        test_hold = 8 + (r >> 20) % 50;
++    }
++    --test_hold;
++    return test_current;
++}
++
++void Netplay::ExchangeInput(NetplayInput& io) {
++    if (!armed.load()) {
++        if (test_input && deterministic.load()) {
++            io = MakeTestInput();
++        }
++        return;
++    }
++    const u64 frame = frame_counter.load();
++    const u32 delay = input_delay.load();
++    const NetplayInput local = test_input ? MakeTestInput() : io;
++
++    local_queue.push_back(local);
++    {
++        Writer w;
++        w.U8(PKT_INPUT);
++        w.U32(active_epoch.load());
++        w.U64(frame + delay);
++        WriteInput(w, local);
++        Send(std::move(w.buf));
++    }
++    const NetplayInput mine = local_queue.front();
++    local_queue.pop_front();
++
++    NetplayInput theirs{};
++    if (frame >= delay) {
++        std::unique_lock lock{in_mutex};
++        const auto start = std::chrono::steady_clock::now();
++        while (true) {
++            auto it = remote_inputs.find(frame);
++            if (it != remote_inputs.end()) {
++                theirs = it->second;
++                remote_inputs.erase(it);
++                break;
++            }
++            if (!connected.load() || !armed.load() || incoming_sync.load()) {
++                // Peer gone, free mode, or the other player is sending his game: stop waiting,
++                // the state transfer is handled at the next frame boundary
++                // The other player is gone: keep playing alone
++                lock.unlock();
++                if (!connected.load()) {
++                    armed = false;
++                    mode = Mode::Free;
++                }
++                stalled = false;
++                io = local;
++                frame_counter = frame + 1;
++                if (!connected.load()) {
++                    LOG_WARNING(Network, "Coop: peer lost at tick {}, continuing solo", frame);
++                }
++                return;
++            }
++            in_cv.wait_for(lock, std::chrono::milliseconds(5));
++            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(250)) {
++                stalled = true;
++            }
++        }
++        stalled = false;
++    }
++
++    const bool host = role.load() == Role::Host;
++    const NetplayInput merged = host ? MergeInputs(mine, theirs) : MergeInputs(theirs, mine);
++    io = merged;
++    frame_counter = frame + 1;
++}
++
++NetplayInput Netplay::MergeInputs(const NetplayInput& p1, const NetplayInput& p2) {
++    // Both machines run this with the same inputs in the same order, so the result (and the
++    // arbitration state) is identical on both sides.
++    NetplayInput merged;
++    merged.buttons = p1.buttons | p2.buttons;
++    if (p1.circle_x != 0 || p1.circle_y != 0) {
++        merged.circle_x = p1.circle_x;
++        merged.circle_y = p1.circle_y;
++    } else {
++        merged.circle_x = p2.circle_x;
++        merged.circle_y = p2.circle_y;
++    }
++
++    constexpr std::size_t MAX_QUEUED = 700; // ~3 s of touch samples
++    const NetplayInput* players[2] = {&p1, &p2};
++    for (int i = 0; i < 2; ++i) {
++        const NetplayInput& p = *players[i];
++        auto& queue = touch_queue[i];
++        if (p.touch) {
++            if (!touch_recording[i]) {
++                touch_recording[i] = true;
++            }
++            if (queue.size() < MAX_QUEUED) {
++                queue.push_back({p.touch_x, p.touch_y, true});
++            }
++        } else if (touch_recording[i]) {
++            // End of the gesture
++            touch_recording[i] = false;
++            queue.push_back({0, 0, false});
++        }
++    }
++    if (touch_owner < 0) {
++        for (int i = 0; i < 2; ++i) {
++            if (!touch_queue[i].empty() && touch_queue[i].front().pressed) {
++                touch_owner = i;
++                break;
++            }
++            // Drop a lone release (can not happen normally)
++            while (!touch_queue[i].empty() && !touch_queue[i].front().pressed) {
++                touch_queue[i].pop_front();
++            }
++        }
++    }
++    if (touch_owner >= 0) {
++        auto& queue = touch_queue[touch_owner];
++        if (queue.empty()) {
++            // Gesture still going but its samples were capped: hold the last position
++            merged.touch = 0;
++        } else {
++            const TouchSample s = queue.front();
++            queue.pop_front();
++            if (s.pressed) {
++                merged.touch = 1;
++                merged.touch_x = s.x;
++                merged.touch_y = s.y;
++            } else {
++                merged.touch = 0; // released: one free frame before the next gesture
++                touch_owner = -1;
++            }
++        }
++    }
++    return merged;
++}
++
++void Netplay::MixStateHash(u64 value) {
++    if (!armed.load()) {
++        return;
++    }
++    rolling_hash = (rolling_hash ^ value) * 0x100000001B3ULL + 0x9E3779B97F4A7C15ULL;
++    const u64 frame = frame_counter.load();
++    if (frame % HASH_INTERVAL != 0) {
++        return;
++    }
++    bool mismatch = false;
++    {
++        std::scoped_lock lock{in_mutex};
++        auto it = remote_hashes.find(frame);
++        if (it != remote_hashes.end()) {
++            mismatch = it->second != rolling_hash;
++            if (!mismatch) {
++                ++hashes_matched;
++            }
++            remote_hashes.erase(it);
++        } else {
++            local_hashes[frame] = rolling_hash;
++        }
++    }
++    Writer w;
++    w.U8(PKT_HASH);
++    w.U32(active_epoch.load());
++    w.U64(frame);
++    w.U64(rolling_hash);
++    Send(std::move(w.buf));
++    if (mismatch && !desynced.exchange(true)) {
++        Emit(Event::Desync, fmt::format("Désynchronisation détectée (tick {}).", frame));
++    }
++}
++
++} // namespace Core
+--- /dev/null	2026-12-01 16:15:26.000000000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.h	2026-12-01 16:12:54.266345400 +0100
+@@ -0,0 +1,119 @@
++// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
++
++#pragma once
++
++#include <functional>
++#include <QObject>
++#include <QString>
++#include <QTimer>
++#include "core/netplay.h"
++
++class QLabel;
++class QMainWindow;
++class QMenu;
++class QMenuBar;
++class QSettings;
++class QAction;
++
++namespace Core {
++class System;
++}
++
++class CoopController : public QObject {
++    Q_OBJECT
++
++public:
++    struct AutoOptions {
++        bool enabled = false;
++        bool host = false;
++        QString address;
++        u16 port = Core::Netplay::DEFAULT_PORT;
++        QString nickname;
++        int delay_ms = 0;
++        bool test_input = false;
++        int quit_after_seconds = 0;
++        bool start_together = false;
++        bool test_modes = false;
++        bool versus_host = false;
++        bool versus_join = false;
++    };
++
++    CoopController(QMainWindow* window, Core::System& system,
++                   std::function<void(const QString&)> boot_game, std::function<void()> stop_game,
++                   std::function<bool()> is_running);
++    ~CoopController() override;
++
++    QMenu* CreateMenu(QMenuBar* bar);
++    QLabel* GetStatusLabel() const {
++        return status_label;
++    }
++
++    /// Called by BootGame right before the ROM is loaded.
++    void BeforeLoadROM();
++    /// Called by BootGame when the ROM could not be loaded.
++    void OnBootFailed();
++    /// Called when the emulation stops.
++    void OnGameShutdown();
++
++    /// True while a coop session (network or forced settings) is in place.
++    bool IsSessionActive() const;
++
++    /// Starts hosting or joining from the command line (used for testing too).
++    void AutoStart(const AutoOptions& options, const QString& rom);
++
++public slots:
++    void OnHost();
++    void OnJoin();
++    void OnLeave();
++    void OnSyncHere();
++    void OnFreeMode();
++    void OnVersusHost();
++    void OnVersusJoin();
++    void OnVersusLeave();
++    void OnBoostToggled(bool enabled);
++
++private slots:
++    void HandleEvent(int event, const QString& message);
++    void UpdateStatus();
++
++private:
++    bool PrepareRom(const QString& path, Core::Netplay::RomInfo& info, QString& error);
++    bool StartHost(const QString& rom, const QString& nick, u16 port, int delay_ms,
++                   bool together, QString& error);
++    bool StartJoin(const QString& rom, const QString& nick, const QString& address, u16 port,
++                   QString& error);
++    void ShowMessage(const QString& title, const QString& text, bool warning);
++    static u32 DelayMsToTicks(int ms);
++    static QString LocalAddresses();
++    bool VersusActive() const;
++    bool StartVersus(bool host, const QString& address, u16 port, const QString& nick,
++                     QString& error);
++    bool WriteBoostCheats(bool enabled, QString& error);
++    bool BoostEnabled() const;
++    QString AskRom(QWidget* parent);
++    bool PrepareVersusStorage(std::string& dir, QString& error);
++    void BootVersus();
++    void OnVersusReset();
++    QMainWindow* window;
++    Core::System& system;
++    std::function<bool()> is_running;
++    QAction* boost_action = nullptr;
++    bool versus_boot_pending = false;
++    bool versus_storage = false;
++    std::string saved_sdmc;
++    std::function<void(const QString&)> boot_game;
++    std::function<void()> stop_game;
++    QLabel* status_label = nullptr;
++    QTimer status_timer;
++    QSettings* settings = nullptr;
++
++    QString rom_path;
++    QString info_text;
++    u16 host_port = Core::Netplay::DEFAULT_PORT;
++    bool boot_pending = false;
++    bool in_game = false;
++    bool peer_left = false;
++
++    AutoOptions auto_options;
++    QTimer quit_timer;
++};--- /dev/null	2026-12-01 16:15:26.000000000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.cpp	2026-12-01 16:13:03.423757600 +0100
+@@ -0,0 +1,964 @@
++// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
++
++#ifdef _WIN32
++#include <winsock2.h>
++#include <iphlpapi.h>
++#include <ws2tcpip.h>
++#pragma comment(lib, "iphlpapi.lib")
++#pragma comment(lib, "ws2_32.lib")
++#endif
++
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <random>
++#include <sstream>
++#include <QApplication>
++#include <QCoreApplication>
++#include <QDialog>
++#include <QDialogButtonBox>
++#include <QFileDialog>
++#include <QCheckBox>
++#include <QDateTime>
++#include <QInputDialog>
++#include <QFormLayout>
++#include <QKeySequence>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QLineEdit>
++#include <QMainWindow>
++#include <QMenu>
++#include <QMenuBar>
++#include <QMessageBox>
++#include <QPushButton>
++#include <QSettings>
++#include <QSpinBox>
++#include <QVBoxLayout>
++#include "citra_qt/coop/coop.h"
++#include "common/file_util.h"
++#include "common/logging/log.h"
++#include "core/cheats/cheats.h"
++#include "core/core.h"
++#include "core/loader/loader.h"
++#include "network/network.h"
++#include "network/room.h"
++#include "network/room_member.h"
++#include "network/verify_user.h"
++
++namespace {
++constexpr double HID_TICK_MS = 1000.0 / 234.0;
++constexpr int DEFAULT_DELAY_MS = 60;
++constexpr u64 IE3_TITLE_ID = 0x00040000000F7F00ULL;
++constexpr u16 VERSUS_PORT = 24872;
++constexpr const char* BOOST_TAG = "IE3 Coop - ";
++
++// Community Action Replay codes for Inazuma Eleven 3 Team Ogre Attacks (EUR)
++// (JourneyOver/CTRPF-AR-CHEAT-CODES)
++struct BoostCheat {
++    const char* name;
++    const char* code;
++};
++constexpr BoostCheat BOOST_CHEATS[] = {
++    {"Argent max", "087E8F30 000F423F"},
++    {"Points de passion max", "087E8F34 000F423F"},
++    {"Stats max (100 joueurs)", "D3000000 15000000\nC0000000 00000064\n002BC3EC 03E703E7\n"
++                                "002BC3F0 03E703E7\n002BC3F4 FFFFFFFF\n002BC3F8 FFFFFFFF\n"
++                                "002BC3FC FFFFFFFF\n102BC400 0000FFFF\nDC000000 00000098\n"
++                                "D1000000 00000000"},
++    {"Niveau 99 apres un match (100 joueurs)",
++     "D3000000 15000000\nC0000000 00000064\n002BFF80 000F423F\nDC000000 0000006C\n"
++     "D1000000 00000000"},
++    {"Objets equipements techniques x99",
++     "C0000000 000003F5\n287E8B19 00000063\nDC000000 00000001\nD1000000 00000000"},
++};
++
++std::filesystem::path ToFsPath(const std::string& utf8) {
++    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
++}
++} // namespace
++
++CoopController::CoopController(QMainWindow* window_, Core::System& system_,
++                               std::function<void(const QString&)> boot_game_,
++                               std::function<void()> stop_game_,
++                               std::function<bool()> is_running_)
++    : QObject(window_), window(window_), system(system_), is_running(std::move(is_running_)),
++      boot_game(std::move(boot_game_)), stop_game(std::move(stop_game_)) {
++    settings = new QSettings(
++        QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "coop.ini"),
++        QSettings::IniFormat, this);
++
++    status_label = new QLabel();
++    status_label->setVisible(false);
++    status_label->setContentsMargins(4, 0, 4, 0);
++
++    Core::Netplay::Instance().SetEventCallback(
++        [this](Core::Netplay::Event ev, const std::string& msg) {
++            const QString text = QString::fromStdString(msg);
++            const int code = static_cast<int>(ev);
++            QMetaObject::invokeMethod(
++                this, [this, code, text] { HandleEvent(code, text); }, Qt::QueuedConnection);
++        });
++
++    connect(&status_timer, &QTimer::timeout, this, &CoopController::UpdateStatus);
++    status_timer.start(500);
++
++    quit_timer.setSingleShot(true);
++    connect(&quit_timer, &QTimer::timeout, this, [this] {
++        auto& np = Core::Netplay::Instance();
++        LOG_INFO(Network,
++                 "Coop test summary: role={} frames={} hashes_matched={} desync={} connected={}",
++                 np.GetRole() == Core::Netplay::Role::Host ? "host" : "client", np.GetFrame(),
++                 np.GetHashesMatched(), np.HasDesynced(), np.IsConnected());
++        stop_game();
++        window->close();
++    });
++}
++
++CoopController::~CoopController() {
++    Core::Netplay::Instance().SetEventCallback(nullptr);
++    Core::Netplay::Instance().Leave();
++}
++
++QMenu* CoopController::CreateMenu(QMenuBar* bar) {
++    QMenu* menu = bar->addMenu(tr("Coop IE3"));
++    QAction* host = menu->addAction(tr("Héberger une partie..."));
++    QAction* join = menu->addAction(tr("Rejoindre une partie..."));
++    menu->addSeparator();
++    QAction* sync = menu->addAction(tr("Faire venir mon ami dans ma partie"));
++    sync->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_J), QKeySequence(Qt::CTRL | Qt::Key_1)});
++    sync->setShortcutContext(Qt::ApplicationShortcut);
++    QAction* free_mode = menu->addAction(tr("Mode libre (chacun sa partie)"));
++    free_mode->setShortcuts(
++        {QKeySequence(Qt::CTRL | Qt::Key_K), QKeySequence(Qt::CTRL | Qt::Key_2)});
++    free_mode->setShortcutContext(Qt::ApplicationShortcut);
++    menu->addSeparator();
++    QAction* leave = menu->addAction(tr("Quitter la session coop"));
++    menu->addSeparator();
++    QAction* vs_host = menu->addAction(tr("Match 1v1 (chacun son équipe) : créer le salon..."));
++    QAction* vs_join = menu->addAction(tr("Match 1v1 (chacun son équipe) : rejoindre..."));
++    QAction* vs_leave = menu->addAction(tr("Match 1v1 : quitter le salon"));
++    QAction* vs_reset = menu->addAction(tr("Match 1v1 : remettre la sauvegarde 1v1 à zéro"));
++    connect(vs_host, &QAction::triggered, this, &CoopController::OnVersusHost);
++    connect(vs_join, &QAction::triggered, this, &CoopController::OnVersusJoin);
++    connect(vs_leave, &QAction::triggered, this, &CoopController::OnVersusLeave);
++    connect(vs_reset, &QAction::triggered, this, &CoopController::OnVersusReset);
++    // The old "boosted team" cheats touched the normal save: remove them
++    if (BoostEnabled()) {
++        QString ignored;
++        WriteBoostCheats(false, ignored);
++    }
++    window->addAction(sync);
++    window->addAction(free_mode);
++    connect(host, &QAction::triggered, this, &CoopController::OnHost);
++    connect(join, &QAction::triggered, this, &CoopController::OnJoin);
++    connect(sync, &QAction::triggered, this, &CoopController::OnSyncHere);
++    connect(free_mode, &QAction::triggered, this, &CoopController::OnFreeMode);
++    connect(leave, &QAction::triggered, this, &CoopController::OnLeave);
++    connect(menu, &QMenu::aboutToShow, this,
++            [this, host, join, leave, sync, free_mode, vs_host, vs_join, vs_leave, vs_reset] {
++        auto& np = Core::Netplay::Instance();
++        const bool active = IsSessionActive();
++        const bool versus = VersusActive();
++        vs_host->setEnabled(!active && !versus);
++        vs_join->setEnabled(!active && !versus);
++        vs_leave->setEnabled(versus || versus_storage);
++        vs_reset->setEnabled(!versus_storage);
++        const bool playing = in_game && np.IsConnected();
++        host->setEnabled(!active && !versus);
++        join->setEnabled(!active && !versus);
++        leave->setEnabled(active);
++        sync->setEnabled(playing && np.GetMode() != Core::Netplay::Mode::Syncing);
++        free_mode->setEnabled(playing && np.GetMode() == Core::Netplay::Mode::Together);
++    });
++    return menu;
++}
++
++bool CoopController::IsSessionActive() const {
++    auto& np = Core::Netplay::Instance();
++    return np.GetRole() != Core::Netplay::Role::None || np.SettingsApplied() || boot_pending ||
++           versus_storage || versus_boot_pending;
++}
++
++u32 CoopController::DelayMsToTicks(int ms) {
++    return static_cast<u32>(std::ceil(static_cast<double>(ms) / HID_TICK_MS));
++}
++
++QString CoopController::LocalAddresses() {
++    QStringList list;
++#ifdef _WIN32
++    ULONG size = 16 * 1024;
++    std::vector<unsigned char> buffer(size);
++    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
++    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
++    ULONG res = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
++    if (res == ERROR_BUFFER_OVERFLOW) {
++        buffer.resize(size);
++        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
++        res = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
++    }
++    if (res == NO_ERROR) {
++        for (auto* a = addrs; a; a = a->Next) {
++            if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
++                continue;
++            }
++            const QString adapter = QString::fromWCharArray(a->FriendlyName);
++            for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
++                char text[INET_ADDRSTRLEN] = {};
++                auto* sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
++                inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text));
++                const QString ip = QString::fromLatin1(text);
++                if (ip.startsWith(QStringLiteral("169.254."))) {
++                    continue;
++                }
++                list << QStringLiteral("%1   (%2)").arg(ip, adapter);
++            }
++        }
++    }
++#endif
++    return list.isEmpty() ? tr("(aucune adresse trouvée)") : list.join(QStringLiteral("\n"));
++}
++
++bool CoopController::PrepareRom(const QString& path, Core::Netplay::RomInfo& info,
++                                QString& error) {
++    if (path.isEmpty()) {
++        error = tr("Choisis la ROM du jeu (.3ds / .cci / .cxi).");
++        return false;
++    }
++    const std::string p = path.toStdString();
++    auto loader = Loader::GetLoader(p);
++    u64 program_id = 0;
++    if (!loader || loader->ReadProgramId(program_id) != Loader::ResultStatus::Success) {
++        error = tr("Impossible de lire cette ROM :\n%1").arg(path);
++        return false;
++    }
++    if (!Core::Netplay::ComputeRomInfo(p, program_id, info)) {
++        error = tr("Impossible d'ouvrir la ROM :\n%1").arg(path);
++        return false;
++    }
++    return true;
++}
++
++bool CoopController::StartHost(const QString& rom, const QString& nick, u16 port, int delay_ms,
++                               bool together, QString& error) {
++    Core::Netplay::RomInfo info;
++    if (!PrepareRom(rom, info, error)) {
++        return false;
++    }
++    std::string err;
++    if (!Core::Netplay::Instance().Host(port, nick.toStdString(), info, DelayMsToTicks(delay_ms),
++                                        together, err)) {
++        error = QString::fromStdString(err);
++        return false;
++    }
++    rom_path = rom;
++    host_port = port;
++    peer_left = false;
++    info_text = tr("en attente d'un joueur (port %1)").arg(port);
++    return true;
++}
++
++bool CoopController::StartJoin(const QString& rom, const QString& nick, const QString& address,
++                               u16 port, QString& error) {
++    Core::Netplay::RomInfo info;
++    if (!PrepareRom(rom, info, error)) {
++        return false;
++    }
++    std::string err;
++    if (!Core::Netplay::Instance().Join(address.trimmed().toStdString(), port,
++                                        nick.toStdString(), info, err)) {
++        error = QString::fromStdString(err);
++        return false;
++    }
++    rom_path = rom;
++    peer_left = false;
++    info_text = tr("connexion à %1:%2...").arg(address.trimmed()).arg(port);
++    return true;
++}
++
++void CoopController::OnHost() {
++    if (IsSessionActive() || VersusActive()) {
++        return;
++    }
++    QDialog dialog(window);
++    dialog.setWindowTitle(tr("Coop IE3 : héberger une partie"));
++    auto* form = new QFormLayout;
++    auto* nick = new QLineEdit(settings->value(QStringLiteral("nickname"), tr("Joueur 1")).toString());
++    auto* rom = new QLineEdit(settings->value(QStringLiteral("rom")).toString());
++    auto* browse = new QPushButton(tr("Parcourir..."));
++    auto* rom_row = new QHBoxLayout;
++    rom_row->addWidget(rom);
++    rom_row->addWidget(browse);
++    auto* port = new QSpinBox;
++    port->setRange(1024, 65535);
++    port->setValue(settings->value(QStringLiteral("host_port"), Core::Netplay::DEFAULT_PORT).toInt());
++    auto* delay = new QSpinBox;
++    delay->setRange(20, 400);
++    delay->setSingleStep(10);
++    delay->setSuffix(tr(" ms"));
++    delay->setValue(settings->value(QStringLiteral("delay_ms"), DEFAULT_DELAY_MS).toInt());
++    form->addRow(tr("Ton pseudo :"), nick);
++    form->addRow(tr("ROM du jeu :"), rom_row);
++    form->addRow(tr("Port :"), port);
++    form->addRow(tr("Délai des touches :"), delay);
++    auto* together = new QCheckBox(tr("Commencer ensemble (sinon chacun sa partie)"));
++    together->setChecked(settings->value(QStringLiteral("start_together"), false).toBool());
++    form->addRow(QString(), together);
++    auto* help = new QLabel(
++        tr("Ton ami doit entrer une de ces adresses dans « Rejoindre » :\n%1\n\n"
++           "Sur Internet, le plus simple est d'utiliser Tailscale (adresse en 100.x.x.x) des "
++           "deux côtés. Sinon, ouvre le port UDP %2 sur ta box.\n"
++           "Délai : augmente-le si le jeu saccade (connexion lointaine).\n\n"
++           "En jeu : Ctrl+J = faire venir ton ami dans ta partie (vous jouez ensemble), "
++           "Ctrl+K = mode libre (chacun sa partie).")
++            .arg(LocalAddresses())
++            .arg(port->value()));
++    help->setWordWrap(true);
++    help->setTextInteractionFlags(Qt::TextSelectableByMouse);
++    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
++    buttons->button(QDialogButtonBox::Ok)->setText(tr("Héberger"));
++    auto* layout = new QVBoxLayout(&dialog);
++    layout->addLayout(form);
++    layout->addWidget(help);
++    layout->addWidget(buttons);
++    connect(browse, &QPushButton::clicked, &dialog, [&] {
++        const QString f = QFileDialog::getOpenFileName(
++            &dialog, tr("Choisir la ROM"), rom->text(),
++            tr("ROM 3DS (*.3ds *.cci *.cxi *.3dsx *.app *.zcci *.zcxi);;Tous (*)"));
++        if (!f.isEmpty()) {
++            rom->setText(f);
++        }
++    });
++    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
++    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
++    if (dialog.exec() != QDialog::Accepted) {
++        return;
++    }
++    settings->setValue(QStringLiteral("nickname"), nick->text());
++    settings->setValue(QStringLiteral("rom"), rom->text());
++    settings->setValue(QStringLiteral("host_port"), port->value());
++    settings->setValue(QStringLiteral("delay_ms"), delay->value());
++    settings->setValue(QStringLiteral("start_together"), together->isChecked());
++    QString error;
++    if (!StartHost(rom->text(), nick->text(), static_cast<u16>(port->value()), delay->value(),
++                   together->isChecked(), error)) {
++        ShowMessage(tr("Coop IE3"), error, true);
++        return;
++    }
++    stop_game();
++}
++
++void CoopController::OnJoin() {
++    if (IsSessionActive() || VersusActive()) {
++        return;
++    }
++    QDialog dialog(window);
++    dialog.setWindowTitle(tr("Coop IE3 : rejoindre une partie"));
++    auto* form = new QFormLayout;
++    auto* nick = new QLineEdit(settings->value(QStringLiteral("nickname"), tr("Joueur 2")).toString());
++    auto* rom = new QLineEdit(settings->value(QStringLiteral("rom")).toString());
++    auto* browse = new QPushButton(tr("Parcourir..."));
++    auto* rom_row = new QHBoxLayout;
++    rom_row->addWidget(rom);
++    rom_row->addWidget(browse);
++    auto* address = new QLineEdit(settings->value(QStringLiteral("join_address")).toString());
++    address->setPlaceholderText(tr("ex : 100.101.102.103"));
++    auto* port = new QSpinBox;
++    port->setRange(1024, 65535);
++    port->setValue(settings->value(QStringLiteral("join_port"), Core::Netplay::DEFAULT_PORT).toInt());
++    form->addRow(tr("Ton pseudo :"), nick);
++    form->addRow(tr("ROM du jeu :"), rom_row);
++    form->addRow(tr("Adresse de l'hôte :"), address);
++    form->addRow(tr("Port :"), port);
++    auto* help = new QLabel(
++        tr("Si l'hôte commence « ensemble », ta sauvegarde de ce jeu est remplacée par la "
++           "sienne ; en mode libre tu gardes la tienne. Quand ton ami te fait venir dans sa "
++           "partie, sa sauvegarde remplace aussi la tienne (copie gardée dans user/coop_backup).\n"
++           "En jeu : Ctrl+J = faire venir ton ami dans ta partie, Ctrl+K = mode libre."));
++    help->setWordWrap(true);
++    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
++    buttons->button(QDialogButtonBox::Ok)->setText(tr("Rejoindre"));
++    auto* layout = new QVBoxLayout(&dialog);
++    layout->addLayout(form);
++    layout->addWidget(help);
++    layout->addWidget(buttons);
++    connect(browse, &QPushButton::clicked, &dialog, [&] {
++        const QString f = QFileDialog::getOpenFileName(
++            &dialog, tr("Choisir la ROM"), rom->text(),
++            tr("ROM 3DS (*.3ds *.cci *.cxi *.3dsx *.app *.zcci *.zcxi);;Tous (*)"));
++        if (!f.isEmpty()) {
++            rom->setText(f);
++        }
++    });
++    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
++    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
++    if (dialog.exec() != QDialog::Accepted) {
++        return;
++    }
++    settings->setValue(QStringLiteral("nickname"), nick->text());
++    settings->setValue(QStringLiteral("rom"), rom->text());
++    settings->setValue(QStringLiteral("join_address"), address->text());
++    settings->setValue(QStringLiteral("join_port"), port->value());
++    if (address->text().trimmed().isEmpty()) {
++        ShowMessage(tr("Coop IE3"), tr("Entre l'adresse IP de l'hôte."), true);
++        return;
++    }
++    QString error;
++    if (!StartJoin(rom->text(), nick->text(), address->text(), static_cast<u16>(port->value()),
++                   error)) {
++        ShowMessage(tr("Coop IE3"), error, true);
++        return;
++    }
++    stop_game();
++}
++
++void CoopController::OnLeave() {
++    if (in_game) {
++        // Stopping the game ends the session and restores the settings
++        stop_game();
++    }
++    boot_pending = false;
++    Core::Netplay::Instance().Leave();
++    Core::Netplay::Instance().RestoreSettings();
++    info_text.clear();
++    UpdateStatus();
++}
++
++void CoopController::OnSyncHere() {
++    auto& np = Core::Netplay::Instance();
++    if (!in_game || !np.IsConnected()) {
++        return;
++    }
++    np.RequestSync();
++    info_text = tr("synchronisation...");
++    UpdateStatus();
++}
++
++void CoopController::OnFreeMode() {
++    auto& np = Core::Netplay::Instance();
++    if (!in_game || np.GetMode() != Core::Netplay::Mode::Together) {
++        return;
++    }
++    np.RequestFree();
++    UpdateStatus();
++}
++
++void CoopController::AutoStart(const AutoOptions& options, const QString& rom) {
++    auto_options = options;
++    if (options.versus_host || options.versus_join) {
++        QString err;
++        const QString vnick = options.nickname.isEmpty() ? QStringLiteral("Joueur") : options.nickname;
++        if (!StartVersus(options.versus_host, options.address, options.port, vnick, err)) {
++            LOG_ERROR(Network, "Versus auto start failed: {}", err.toStdString());
++            return;
++        }
++        settings->setValue(QStringLiteral("rom"), rom);
++        BootVersus();
++        return;
++    }
++    QString error;
++    const QString nick = options.nickname.isEmpty()
++                             ? (options.host ? QStringLiteral("Hote") : QStringLiteral("Invite"))
++                             : options.nickname;
++    Core::Netplay::Instance().SetTestInput(options.test_input);
++    const bool ok = options.host ? StartHost(rom, nick, options.port,
++                                             options.delay_ms > 0 ? options.delay_ms
++                                                                  : DEFAULT_DELAY_MS,
++                                             options.start_together, error)
++                                 : StartJoin(rom, nick, options.address, options.port, error);
++    if (!ok) {
++        LOG_ERROR(Network, "Coop auto start failed: {}", error.toStdString());
++        if (options.quit_after_seconds > 0) {
++            window->close();
++        } else {
++            ShowMessage(tr("Coop IE3"), error, true);
++        }
++    }
++}
++
++void CoopController::BeforeLoadROM() {
++    if (versus_boot_pending) {
++        versus_boot_pending = false;
++        std::string dir;
++        QString error;
++        if (!PrepareVersusStorage(dir, error)) {
++            ShowMessage(tr("Match 1v1"), error, true);
++            return;
++        }
++        saved_sdmc = FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir);
++        FileUtil::UpdateUserPath(FileUtil::UserPath::SDMCDir, dir);
++        versus_storage = true;
++        LOG_INFO(Network, "Versus: using the 1v1 save in {}", dir);
++        return;
++    }
++    if (!boot_pending) {
++        return;
++    }
++    boot_pending = false;
++    auto& np = Core::Netplay::Instance();
++    const auto session = np.GetSession();
++    if (!session || !np.IsConnected()) {
++        np.Leave();
++        return;
++    }
++    np.ApplySessionSettings(*session);
++    np.StartSessionGame();
++    in_game = true;
++    if (auto_options.enabled && auto_options.quit_after_seconds > 0) {
++        quit_timer.start(auto_options.quit_after_seconds * 1000);
++    }
++    if (auto_options.enabled && auto_options.test_modes) {
++        // Test scenario: free -> host brings client -> free -> client brings host
++        const bool host = np.GetRole() == Core::Netplay::Role::Host;
++        if (host) {
++            QTimer::singleShot(25000, this, [] { Core::Netplay::Instance().RequestSync(); });
++            QTimer::singleShot(70000, this, [] { Core::Netplay::Instance().RequestFree(); });
++        } else {
++            QTimer::singleShot(95000, this, [] { Core::Netplay::Instance().RequestSync(); });
++        }
++    }
++}
++
++void CoopController::OnBootFailed() {
++    if (versus_storage) {
++        FileUtil::UpdateUserPath(FileUtil::UserPath::SDMCDir, saved_sdmc);
++        versus_storage = false;
++    }
++    auto& np = Core::Netplay::Instance();
++    if (np.GetRole() != Core::Netplay::Role::None || np.SettingsApplied()) {
++        np.Leave();
++        np.RestoreSettings();
++        in_game = false;
++        ShowMessage(tr("Coop IE3"), tr("Le jeu n'a pas pu démarrer, la session coop est fermée."),
++                    true);
++    }
++}
++
++void CoopController::OnGameShutdown() {
++    if (versus_storage) {
++        // Back to the normal save
++        FileUtil::UpdateUserPath(FileUtil::UserPath::SDMCDir, saved_sdmc);
++        versus_storage = false;
++        LOG_INFO(Network, "Versus: back to the normal save");
++    }
++    auto& np = Core::Netplay::Instance();
++    if (!in_game && !np.SettingsApplied()) {
++        return;
++    }
++    np.Leave();
++    np.RestoreSettings();
++    in_game = false;
++    info_text.clear();
++    UpdateStatus();
++}
++
++void CoopController::HandleEvent(int code, const QString& message) {
++    using Ev = Core::Netplay::Event;
++    auto& np = Core::Netplay::Instance();
++    switch (static_cast<Ev>(code)) {
++    case Ev::PeerConnected:
++        info_text = message;
++        break;
++    case Ev::SessionReady: {
++        if (np.GetRole() == Core::Netplay::Role::None || in_game || boot_pending) {
++            break;
++        }
++        if (np.GetRole() == Core::Netplay::Role::Client) {
++            const auto session = np.GetSession();
++            std::string err;
++            if (!session || !Core::Netplay::ApplySessionFiles(*session, err)) {
++                np.Leave();
++                ShowMessage(tr("Coop IE3"),
++                            tr("Impossible de recevoir la sauvegarde de l'hôte :\n%1")
++                                .arg(QString::fromStdString(err)),
++                            true);
++                break;
++            }
++        }
++        info_text = message;
++        boot_pending = true;
++        boot_game(rom_path);
++        if (boot_pending) {
++            // BootGame returned before loading the ROM (it was refused)
++            boot_pending = false;
++            np.Leave();
++        }
++        break;
++    }
++    case Ev::Disconnected:
++        peer_left = true;
++        info_text = message;
++        if (in_game) {
++            ShowMessage(tr("Coop IE3"),
++                        tr("%1\nTu peux continuer à jouer seul. Pour rejouer à deux, arrête le "
++                           "jeu puis relancez une session.")
++                            .arg(message),
++                        false);
++        } else if (np.GetRole() == Core::Netplay::Role::Host) {
++            // Still hosting: wait for another player
++            peer_left = false;
++            info_text = tr("en attente d'un joueur (port %1)").arg(host_port);
++        } else {
++            np.Leave();
++        }
++        break;
++    case Ev::Error:
++        np.Leave();
++        info_text.clear();
++        if (auto_options.enabled && auto_options.quit_after_seconds > 0) {
++            LOG_ERROR(Network, "Coop error: {}", message.toStdString());
++            window->close();
++        } else {
++            ShowMessage(tr("Coop IE3"), message, true);
++        }
++        break;
++    case Ev::Desync:
++        ShowMessage(tr("Coop IE3"),
++                    tr("%1\nVos deux parties ne sont plus identiques. Faites une sauvegarde "
++                       "dans le jeu côté hôte, arrêtez, puis relancez la session.")
++                        .arg(message),
++                    true);
++        break;
++    case Ev::Info:
++        info_text = message;
++        break;
++    }
++    UpdateStatus();
++}
++
++void CoopController::UpdateStatus() {
++    auto& np = Core::Netplay::Instance();
++    if (VersusActive()) {
++        status_label->setVisible(true);
++        QString state = tr("connexion...");
++        std::size_t players = 0;
++        if (auto member = Network::GetRoomMember().lock()) {
++            if (member->IsConnected()) {
++                players = member->GetMemberInformation().size();
++                state = players >= 2 ? tr("2 joueurs : dans le jeu, Connect > Match")
++                                     : tr("en attente de l'autre joueur");
++            } else if (member->GetState() == Network::RoomMember::State::Idle) {
++                state = tr("déconnecté");
++            }
++        }
++        status_label->setText(tr("Match 1v1 | salon : %1%2")
++                                  .arg(state)
++                                  .arg(versus_storage ? tr(" | sauvegarde 1v1") : QString()));
++        return;
++    }
++    const bool active = np.GetRole() != Core::Netplay::Role::None || np.SettingsApplied();
++    status_label->setVisible(active);
++    if (!active) {
++        status_label->clear();
++        return;
++    }
++    QString text;
++    if (in_game && np.IsConnected() && np.GetMode() == Core::Netplay::Mode::Syncing) {
++        text = tr("Coop avec %1 | TÉLÉPORTATION en cours...")
++                   .arg(QString::fromStdString(np.GetPeerName()));
++    } else if (in_game && np.IsConnected() && np.GetMode() == Core::Netplay::Mode::Free) {
++        text = tr("Coop avec %1 | MODE LIBRE (chacun sa partie) | ping %2 ms | Ctrl+J : faire "
++                  "venir ton ami")
++                   .arg(QString::fromStdString(np.GetPeerName()))
++                   .arg(np.GetPingMs());
++    } else if (np.IsLockstepActive() && np.IsConnected()) {
++        const int delay_ms = static_cast<int>(std::lround(np.GetInputDelay() * HID_TICK_MS));
++        text = tr("Coop avec %1 | ENSEMBLE | ping %2 ms | délai %3 ms | synchro %4 | Ctrl+K : "
++                  "mode libre")
++                   .arg(QString::fromStdString(np.GetPeerName()))
++                   .arg(np.GetPingMs())
++                   .arg(delay_ms)
++                   .arg(np.HasDesynced() ? tr("PERDUE") : tr("OK (%1)").arg(np.GetHashesMatched()));
++        if (np.IsStalled()) {
++            text += tr(" | attente de l'autre joueur...");
++        }
++    } else if (in_game && peer_left) {
++        text = tr("Coop terminée : tu joues seul");
++    } else {
++        text = tr("Coop : %1").arg(info_text);
++    }
++    status_label->setText(text);
++}
++
++bool CoopController::VersusActive() const {
++    if (auto room = Network::GetRoom().lock()) {
++        if (room->GetState() == Network::Room::State::Open) {
++            return true;
++        }
++    }
++    if (auto member = Network::GetRoomMember().lock()) {
++        return member->IsConnected() ||
++               member->GetState() == Network::RoomMember::State::Joining;
++    }
++    return false;
++}
++
++bool CoopController::StartVersus(bool host, const QString& address, u16 port, const QString& nick,
++                                 QString& error) {
++    auto room = Network::GetRoom().lock();
++    auto member = Network::GetRoomMember().lock();
++    if (!room || !member) {
++        error = tr("Le réseau de l'émulateur n'est pas disponible.");
++        return false;
++    }
++    if (member->IsConnected()) {
++        error = tr("Tu es déjà dans un salon (menu Multiplayer > Leave Room).");
++        return false;
++    }
++    const std::string name = nick.trimmed().isEmpty() ? std::string("Joueur")
++                                                       : nick.trimmed().toStdString();
++    if (host) {
++        if (room->GetState() == Network::Room::State::Open) {
++            room->Destroy();
++        }
++        if (!room->Create("IE3 Coop 1v1", "", "", port, "", 2, name, "Inazuma Eleven 3",
++                          IE3_TITLE_ID, std::make_unique<Network::VerifyUser::NullBackend>())) {
++            error = tr("Impossible de créer le salon sur le port %1 (déjà utilisé ?).").arg(port);
++            return false;
++        }
++    }
++    std::random_device rd;
++    std::mt19937_64 gen(rd());
++    const std::string console_hash = fmt::format("{:016x}{:016x}{:016x}{:016x}", gen(), gen(),
++                                                 gen(), gen());
++    const std::string target = host ? std::string("127.0.0.1") : address.trimmed().toStdString();
++    member->Join(name, console_hash, target.c_str(), port, 0, Network::NoPreferredMac, "", "");
++    LOG_INFO(Network, "Versus: {} room on {}:{}", host ? "hosting" : "joining", target, port);
++    UpdateStatus();
++    return true;
++}
++
++bool CoopController::PrepareVersusStorage(std::string& dir, QString& error) {
++    dir = FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "sdmc_1v1/";
++    const std::string data_dir = dir +
++                                 "Nintendo 3DS/00000000000000000000000000000000/"
++                                 "00000000000000000000000000000000/title/00040000/000f7f00/data/";
++    const auto save = ToFsPath(data_dir + "00000001/ina3O_save.dat");
++    std::error_code ec;
++    if (std::filesystem::exists(save, ec)) {
++        return true;
++    }
++    const std::string src_dir =
++        QCoreApplication::applicationDirPath().toStdString() + "/ie3_1v1/";
++    const auto src_save = ToFsPath(src_dir + "ina3O_save.dat");
++    const auto src_meta = ToFsPath(src_dir + "00000001.metadata");
++    if (!std::filesystem::exists(src_save, ec) || !std::filesystem::exists(src_meta, ec)) {
++        error = tr("Sauvegarde 1v1 introuvable (dossier ie3_1v1 à côté de azahar.exe).");
++        return false;
++    }
++    std::filesystem::create_directories(ToFsPath(data_dir + "00000001"), ec);
++    std::filesystem::copy_file(src_save, save, std::filesystem::copy_options::overwrite_existing,
++                               ec);
++    if (!ec) {
++        std::filesystem::copy_file(src_meta, ToFsPath(data_dir + "00000001.metadata"),
++                                   std::filesystem::copy_options::overwrite_existing, ec);
++    }
++    if (ec) {
++        error = tr("Impossible d'installer la sauvegarde 1v1 : %1")
++                    .arg(QString::fromStdString(ec.message()));
++        return false;
++    }
++    return true;
++}
++
++void CoopController::BootVersus() {
++    const QString rom = AskRom(window);
++    if (rom.isEmpty()) {
++        return;
++    }
++    rom_path = rom;
++    if (is_running()) {
++        stop_game();
++    }
++    versus_boot_pending = true;
++    boot_game(rom);
++    versus_boot_pending = false;
++}
++
++void CoopController::OnVersusReset() {
++    if (versus_storage) {
++        return;
++    }
++    const auto dir = ToFsPath(FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "sdmc_1v1");
++    std::error_code ec;
++    std::filesystem::remove_all(dir, ec);
++    ShowMessage(tr("Match 1v1"),
++                ec ? tr("Impossible d'effacer : %1").arg(QString::fromStdString(ec.message()))
++                   : tr("La sauvegarde 1v1 sera réinstallée (100 joueurs niveau 99) au prochain "
++                        "match 1v1."),
++                bool(ec));
++}
++
++QString CoopController::AskRom(QWidget* parent) {
++    QString rom = settings->value(QStringLiteral("rom")).toString();
++    if (rom.isEmpty() || !std::filesystem::exists(ToFsPath(rom.toStdString()))) {
++        rom = QFileDialog::getOpenFileName(
++            parent, tr("Choisir la ROM"), QString(),
++            tr("ROM 3DS (*.3ds *.cci *.cxi *.3dsx *.app *.zcci *.zcxi);;Tous (*)"));
++        if (!rom.isEmpty()) {
++            settings->setValue(QStringLiteral("rom"), rom);
++        }
++    }
++    return rom;
++}
++
++void CoopController::OnVersusHost() {
++    if (IsSessionActive() || VersusActive()) {
++        return;
++    }
++    const QString nick = settings->value(QStringLiteral("nickname"), tr("Joueur 1")).toString();
++    QString error;
++    if (!StartVersus(true, QString(), VERSUS_PORT, nick, error)) {
++        ShowMessage(tr("Match 1v1"), error, true);
++        return;
++    }
++    ShowMessage(tr("Match 1v1"),
++                tr("Salon créé. Ton ami choisit « Match 1v1 : rejoindre » avec une de ces "
++                   "adresses :\n%1\n(port UDP %2)\n\nLe jeu redémarre avec la sauvegarde spéciale 1v1 (ta vraie "
++                   "sauvegarde n'est pas touchée). Ensuite, chacun : écran titre > Connect > la "
++                   "sauvegarde > Match > Organise team (choisis tes joueurs) > puis l'un fait Host, "
++                   "l'autre Join.")
++                    .arg(LocalAddresses())
++                    .arg(VERSUS_PORT),
++                false);
++    BootVersus();
++}
++
++void CoopController::OnVersusJoin() {
++    if (IsSessionActive() || VersusActive()) {
++        return;
++    }
++    bool ok = false;
++    const QString address = QInputDialog::getText(
++        window, tr("Match 1v1"), tr("Adresse de ton ami (ex : 100.x.x.x) :"), QLineEdit::Normal,
++        settings->value(QStringLiteral("join_address")).toString(), &ok);
++    if (!ok || address.trimmed().isEmpty()) {
++        return;
++    }
++    settings->setValue(QStringLiteral("join_address"), address.trimmed());
++    const QString nick = settings->value(QStringLiteral("nickname"), tr("Joueur 2")).toString();
++    QString error;
++    if (!StartVersus(false, address, VERSUS_PORT, nick, error)) {
++        ShowMessage(tr("Match 1v1"), error, true);
++        return;
++    }
++    BootVersus();
++}
++
++void CoopController::OnVersusLeave() {
++    if (versus_storage) {
++        stop_game();
++    }
++    if (auto member = Network::GetRoomMember().lock()) {
++        if (member->IsConnected()) {
++            member->Leave();
++        }
++    }
++    if (auto room = Network::GetRoom().lock()) {
++        if (room->GetState() == Network::Room::State::Open) {
++            room->Destroy();
++        }
++    }
++    UpdateStatus();
++}
++
++bool CoopController::BoostEnabled() const {
++    const std::string path = FileUtil::GetUserPath(FileUtil::UserPath::CheatsDir) +
++                             fmt::format("{:016X}.txt", IE3_TITLE_ID);
++    std::ifstream in(ToFsPath(path));
++    std::string line;
++    bool in_ours = false;
++    while (std::getline(in, line)) {
++        if (!line.empty() && line.front() == '[') {
++            in_ours = line.find(BOOST_TAG) != std::string::npos;
++        } else if (in_ours && line.rfind("*citra_enabled", 0) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool CoopController::WriteBoostCheats(bool enabled, QString& error) {
++    const std::string dir = FileUtil::GetUserPath(FileUtil::UserPath::CheatsDir);
++    const std::string path = dir + fmt::format("{:016X}.txt", IE3_TITLE_ID);
++    std::error_code ec;
++    std::filesystem::create_directories(ToFsPath(dir), ec);
++
++    // Keep the cheats that are not ours
++    std::string kept;
++    {
++        std::ifstream in(ToFsPath(path));
++        std::string line;
++        bool in_ours = false;
++        while (std::getline(in, line)) {
++            if (!line.empty() && line.front() == '[') {
++                in_ours = line.find(BOOST_TAG) != std::string::npos;
++            }
++            if (!in_ours) {
++                kept += line + "\n";
++            }
++        }
++    }
++    std::ostringstream out;
++    out << kept;
++    for (const auto& cheat : BOOST_CHEATS) {
++        if (!enabled) {
++            break;
++        }
++        out << "[" << BOOST_TAG << cheat.name << "]\n";
++        out << "*citra_enabled\n";
++        out << cheat.code << "\n\n";
++    }
++    std::ofstream file(ToFsPath(path), std::ios::trunc);
++    if (!file) {
++        error = tr("Impossible d'écrire le fichier de codes : %1").arg(QString::fromStdString(path));
++        return false;
++    }
++    file << out.str();
++    return true;
++}
++
++void CoopController::OnBoostToggled(bool enabled) {
++    if (enabled) {
++        // Back up the save first: the codes write into the game data
++        const std::string sd = FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir) +
++                               "Nintendo 3DS/00000000000000000000000000000000/"
++                               "00000000000000000000000000000000/title/00040000/000f7f00";
++        const auto src = ToFsPath(sd);
++        std::error_code ec;
++        if (std::filesystem::exists(src, ec)) {
++            const auto stamp = QDateTime::currentDateTime()
++                                   .toString(QStringLiteral("yyyy-MM-dd_HH-mm-ss"))
++                                   .toStdString();
++            const auto dst =
++                ToFsPath(FileUtil::GetUserPath(FileUtil::UserPath::UserDir)) / "boost_backup" /
++                stamp;
++            std::filesystem::create_directories(dst, ec);
++            std::filesystem::copy(src, dst, std::filesystem::copy_options::recursive, ec);
++        }
++    }
++    QString error;
++    if (!WriteBoostCheats(enabled, error)) {
++        ShowMessage(tr("Équipe boostée"), error, true);
++        return;
++    }
++    if (is_running()) {
++        system.CheatEngine().LoadCheatFile(IE3_TITLE_ID);
++    }
++    ShowMessage(tr("Équipe boostée"),
++                enabled ? tr("Codes activés : argent et points de passion max, stats max, "
++                             "niveau 99 après le prochain match, objets / équipements / "
++                             "techniques x99.\nJoue un match puis SAUVEGARDE dans le jeu pour les "
++                             "garder. Ta sauvegarde a été copiée dans user/boost_backup.\n"
++                             "Les niveaux des techniques ne sont pas couverts par ces codes.")
++                        : tr("Codes désactivés (ce qui a déjà été sauvegardé dans le jeu reste)."),
++                false);
++    UpdateStatus();
++}
++
++void CoopController::ShowMessage(const QString& title, const QString& text, bool warning) {
++    auto* box = new QMessageBox(warning ? QMessageBox::Warning : QMessageBox::Information, title,
++                                text, QMessageBox::Ok, window);
++    box->setAttribute(Qt::WA_DeleteOnClose);
++    box->setModal(false);
++    box->show();
++}
