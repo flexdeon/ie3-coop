@@ -10,8 +10,10 @@ Aucune ROM n'est fournie : chaque joueur utilise sa propre copie du jeu.
   - *Mode libre* : chacun joue sa propre partie.
   - **Ctrl+J** : faire venir son ami dans sa partie (téléportation), puis vous jouez ensemble.
   - **Ctrl+K** : revenir en mode libre.
-  - Écran tactile partagé : le premier qui touche garde la main, le geste de l'autre est joué juste après.
-- **Match 1v1** : le mode match en communication locale du jeu, passé par Internet, avec une **sauvegarde 1v1 séparée** (100 joueurs niveau 99, techniques au max, objets ×99). La sauvegarde normale n'est jamais modifiée.
+  - **Deux doigts en même temps pendant les matchs** (mode ensemble) : chacun trace le chemin de son joueur ou fait sa passe en même temps que l'autre. Le contrôleur tactile du match est exécuté une fois par joueur, avec un état de geste séparé (petite routine ARM ajoutée en mémoire par l'émulateur, aucune ROM modifiée).
+  - Ailleurs (menus, boutons des duels) : écran tactile partagé, le premier qui touche garde la main, le geste de l'autre est joué juste après.
+- **Match 1v1** : le mode match en communication locale du jeu, passé par Internet, avec une **sauvegarde 1v1 séparée** : partie terminée (après-jeu débloqué), 100 joueurs niveau 99, techniques au max, objets ×99. La sauvegarde normale n'est jamais modifiée.
+  - **Choisir ses joueurs** : menu *Coop IE3 > Match 1v1 : choisir mes 100 joueurs…* — les 2355 joueurs du jeu, recherche par nom, 100 maximum (limite de la sauvegarde du jeu). Les joueurs ajoutés sont niveau 99 avec leurs techniques au max.
 - **Mises à jour automatiques** : `Lancer IE3 Coop.bat` installe la dernière version publiée avant de lancer le jeu (le dossier `user` n'est jamais touché).
 
 ## Installation
@@ -25,7 +27,8 @@ Pour jouer à distance, le plus simple est [Tailscale](https://tailscale.com) ch
 ## Code source
 
 - `ie3_coop.patch` : toutes les modifications, à appliquer sur les sources *azahar-unified-source-2127.1* (release officielle d'Azahar).
-- `tools/gen_save_1v1.py` : générateur de la sauvegarde 1v1. Il s'appuie sur les données joueurs d'[Inazuma Eleven Toolbox](https://github.com/SwareJonge/Inazuma-Eleven-Toolbox).
+- `tools/gen_save_1v1_v2.py` : générateur de la sauvegarde 1v1 (à partir d'une sauvegarde de partie terminée) et de la liste des joueurs du sélecteur. Il s'appuie sur les données joueurs d'[Inazuma Eleven Toolbox](https://github.com/SwareJonge/Inazuma-Eleven-Toolbox). (`gen_save_1v1.py` : ancien générateur.)
+- `tools/ie3_two_touch_tramp.py` : source de la routine ARM des deux points tactiles (assemblée avec Keystone).
 - `tools/publier_mise_a_jour.ps1` : script de publication d'une nouvelle version.
 
 ## Licence
