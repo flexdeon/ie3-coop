@@ -1,6 +1,6 @@
 # IE3 Coop
 
-Version modifiée de l'émulateur [Azahar](https://github.com/azahar-emu/azahar) (2127.1) pour jouer à **Inazuma Eleven 3 : Les Ogres Attaquent ! (EUR, 3DS)** à deux en ligne.
+Version modifiée de l'émulateur [Azahar](https://github.com/azahar-emu/azahar) (2127.1) pour jouer à deux en ligne à **Inazuma Eleven 3 : Les Ogres Attaquent ! (EUR, 3DS)** et à **Inazuma Eleven GO Chrono Stones Thunderflash (EUR, 3DS)**. Au lancement, une fenêtre permet de choisir le jeu.
 
 Aucune ROM n'est fournie : chaque joueur utilise sa propre copie du jeu.
 
@@ -16,6 +16,12 @@ Aucune ROM n'est fournie : chaque joueur utilise sa propre copie du jeu.
 - **Match 1v1** : le mode match en communication locale du jeu, passé par Internet, avec une **sauvegarde 1v1 séparée** : partie terminée (après-jeu débloqué), 100 joueurs niveau 99, techniques au max, objets ×99. La sauvegarde normale n'est jamais modifiée.
   - **Choisir ses joueurs** : menu *Coop IE3 > Match 1v1 : choisir mes 100 joueurs…* — les 2355 joueurs du jeu, recherche par nom, 100 maximum (limite de la sauvegarde du jeu). Les joueurs ajoutés sont niveau 99 avec leurs techniques au max.
 - **Mises à jour automatiques** : `Lancer IE3 Coop.bat` installe la dernière version publiée avant de lancer le jeu (le dossier `user` n'est jamais touché).
+
+## Chrono Stones
+
+- Match 1v1 avec une sauvegarde séparée : 112 joueurs niveau 99 (16 titulaires + 6 pages de remplaçants, le maximum du jeu), choix parmi les 1567 joueurs du jeu.
+- Sauvegarde `game.ie` chiffrée (XORShift Level-5 + CRC32 des données chiffrées) : `tools/cs_save.py`, et `tools/gen_cs_1v1.py` pour la sauvegarde 1v1 et la liste des joueurs (données d'[InazumaElevenSaveEditor](https://github.com/Tiniifan/InazumaElevenSaveEditor)).
+- Les deux doigts simultanés en match ne concernent qu'IE3.
 
 ## Installation
 
