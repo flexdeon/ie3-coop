@@ -438,7 +438,7 @@
      MultiplayerState* multiplayer_state = nullptr;
 +    CoopController* coop = nullptr;
  
-     LedWidget* notification_led = nullptr;--- /dev/null	2026-12-01 16:47:01.000000000 +0100
+     LedWidget* notification_led = nullptr;--- /dev/null	2026-12-01 17:03:26.000000000 +0100
 +++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.h	2026-12-01 13:01:37.535263900 +0100
 @@ -0,0 +1,270 @@
 +// IE3 Coop: lockstep input netplay for Azahar.
@@ -710,7 +710,7 @@
 +    Saved* saved = nullptr;
 +};
 +
-+} // namespace Core--- /dev/null	2026-12-01 16:47:01.000000000 +0100
++} // namespace Core--- /dev/null	2026-12-01 17:03:27.000000000 +0100
 +++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/core/netplay.cpp	2026-12-01 13:05:37.929013600 +0100
 @@ -0,0 +1,1567 @@
 +// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
@@ -2280,7 +2280,7 @@
 +}
 +
 +} // namespace Core
---- /dev/null	2026-12-01 16:47:02.000000000 +0100
+--- /dev/null	2026-12-01 17:03:27.000000000 +0100
 +++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.h	2026-12-01 16:12:54.266345400 +0100
 @@ -0,0 +1,119 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
@@ -2401,9 +2401,9 @@
 +
 +    AutoOptions auto_options;
 +    QTimer quit_timer;
-+};--- /dev/null	2026-12-01 16:47:02.000000000 +0100
-+++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.cpp	2026-12-01 16:45:24.556559200 +0100
-@@ -0,0 +1,983 @@
++};--- /dev/null	2026-12-01 17:03:27.000000000 +0100
++++ /c/Users/diver/Desktop/CODE/IE3_Coop/src/azahar-unified-source-2127.1/src/citra_qt/coop/coop.cpp	2026-12-01 17:01:45.905269700 +0100
+@@ -0,0 +1,1033 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2415,9 +2415,12 @@
 +#endif
 +
 +#include <cmath>
++#include <cstring>
++#include <iterator>
 +#include <filesystem>
 +#include <fstream>
 +#include <random>
++#include <boost/crc.hpp>
 +#include <sstream>
 +#include <QApplication>
 +#include <QCoreApplication>
@@ -3152,6 +3155,50 @@
 +    return true;
 +}
 +
++namespace {
++// Fixes 1v1 saves made by IE3 Coop v1/v2: the added players carried the "must stay in the
++// party" flag of the captain (byte 0x5B = 0x15), so they could not be swapped out.
++bool RepairVersusSave(const std::filesystem::path& path) {
++    std::vector<char> d;
++    {
++        std::ifstream in(path, std::ios::binary);
++        if (!in) {
++            return false;
++        }
++        d.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++    }
++    if (d.size() < 0x10000 || std::string(d.data() + 4, 15) != "INAZUMA_ELEVEN3") {
++        return false;
++    }
++    auto* u = reinterpret_cast<unsigned char*>(d.data());
++    const int count = u[0x57];
++    bool changed = false;
++    for (int i = 0; i < count && i < 100; ++i) {
++        unsigned char* p = u + 0x11F8 + i * 0x6C;
++        const int scout = p[4] | (p[5] << 8);
++        if (scout != 1 && p[0x5B] == 0x15) {
++            p[0x5B] = 0x10;
++            changed = true;
++        }
++    }
++    if (!changed) {
++        return false;
++    }
++    auto crc = [&](std::size_t start, std::size_t len) {
++        boost::crc_32_type c;
++        c.process_bytes(u + start, len);
++        return static_cast<u32>(c.checksum());
++    };
++    auto put = [&](std::size_t off, u32 v) { std::memcpy(u + off, &v, 4); };
++    put(0x44, crc(0xC8, 0x59A0));
++    put(0x40, crc(0x44, 0x84));
++    put(0x00, crc(0x04, 0x3C));
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    out.write(d.data(), static_cast<std::streamsize>(d.size()));
++    return static_cast<bool>(out);
++}
++} // namespace
++
 +bool CoopController::PrepareVersusStorage(std::string& dir, QString& error) {
 +    dir = FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "sdmc_1v1/";
 +    const std::string data_dir = dir +
@@ -3160,6 +3207,9 @@
 +    const auto save = ToFsPath(data_dir + "00000001/ina3O_save.dat");
 +    std::error_code ec;
 +    if (std::filesystem::exists(save, ec)) {
++        if (RepairVersusSave(save)) {
++            LOG_INFO(Network, "Versus: repaired the 1v1 save (added players were locked in the party)");
++        }
 +        return true;
 +    }
 +    const std::string src_dir =
