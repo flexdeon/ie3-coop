@@ -10,7 +10,8 @@ Aucune ROM n'est fournie : chaque joueur utilise sa propre copie du jeu.
   - *Mode libre* : chacun joue sa propre partie.
   - **Ctrl+J** : faire venir son ami dans sa partie (téléportation), puis vous jouez ensemble.
   - **Ctrl+K** : revenir en mode libre.
-  - **Deux doigts en même temps pendant les matchs** (mode ensemble) : chacun trace le chemin de son joueur ou fait sa passe en même temps que l'autre. Le contrôleur tactile du match est exécuté une fois par joueur, avec un état de geste séparé (petite routine ARM ajoutée en mémoire par l'émulateur, aucune ROM modifiée).
+  - **Deux doigts en même temps pendant les matchs** (mode ensemble) : chacun trace le chemin de son joueur ou fait sa passe en même temps que l'autre. Le contrôleur tactile du match est exécuté une fois par joueur, avec un état de geste séparé ; les champs partagés (minuterie de la caméra…) restent communs (petite routine ARM ajoutée en mémoire par l'émulateur, aucune ROM modifiée).
+  - **Vitesse du jeu partagée** : menu *Coop IE3 > Vitesse du jeu* (100 % à Maximum, Ctrl+Haut / Ctrl+Bas), appliquée chez les deux joueurs en même temps.
   - Ailleurs (menus, boutons des duels) : écran tactile partagé, le premier qui touche garde la main, le geste de l'autre est joué juste après.
 - **Match 1v1** : le mode match en communication locale du jeu, passé par Internet, avec une **sauvegarde 1v1 séparée** : partie terminée (après-jeu débloqué), 100 joueurs niveau 99, techniques au max, objets ×99. La sauvegarde normale n'est jamais modifiée.
   - **Choisir ses joueurs** : menu *Coop IE3 > Match 1v1 : choisir mes 100 joueurs…* — les 2355 joueurs du jeu, recherche par nom, 100 maximum (limite de la sauvegarde du jeu). Les joueurs ajoutés sont niveau 99 avec leurs techniques au max.
