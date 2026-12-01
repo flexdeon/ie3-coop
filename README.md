@@ -19,7 +19,8 @@ Aucune ROM n'est fournie : chaque joueur utilise sa propre copie du jeu.
 
 ## Chrono Stones
 
-- Match 1v1 avec une sauvegarde séparée : 112 joueurs niveau 99 (16 titulaires + 6 pages de remplaçants, le maximum du jeu), choix parmi les 1567 joueurs du jeu.
+- Match 1v1 avec une sauvegarde séparée de partie terminée : 336 joueurs niveau 99 (le maximum), choix parmi les 1567 joueurs du jeu.
+- Règle du jeu : l'« index » d'un joueur vaut (compteur << 16) | case ; la case (12 bits bas) doit être inférieure à la capacité de l'effectif (112 au chapitre 1, 336 en fin de jeu), sinon le joueur est ignoré.
 - Sauvegarde `game.ie` chiffrée (XORShift Level-5 + CRC32 des données chiffrées) : `tools/cs_save.py`, et `tools/gen_cs_1v1.py` pour la sauvegarde 1v1 et la liste des joueurs (données d'[InazumaElevenSaveEditor](https://github.com/Tiniifan/InazumaElevenSaveEditor)).
 - Les deux doigts simultanés en match ne concernent qu'IE3.
 
