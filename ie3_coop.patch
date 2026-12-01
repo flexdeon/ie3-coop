@@ -2483,7 +2483,7 @@
 +    QTimer quit_timer;
 +};--- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,1853 @@
+@@ -0,0 +1,1883 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -3652,6 +3652,14 @@
 +    return ids;
 +}
 +
++// Miximax forms are not real players: no model, portrait or stamina in game
++constexpr u32 CS_MIXIMAX_IDS[] = {0x35797189, 0xAC702033, 0xDB7710A5, 0x45138506, 0x3214B590, 0xAB1DE42A, 0xDC1AD4BC, 0x4CA5C92D, 0x3BA2F9BB, 0x5B65705E, 0x2C6240C8, 0xB56B1172, 0xC26C21E4, 0x5C08B447, 0x2B0F84D1, 0xB206D56B, 0x074F130B, 0x9E4642B1, 0xE9417227, 0x7725E784, 0x0022D712, 0x992B86A8, 0xEE2CB63E, 0x7E93ABAF, 0x09949B39, 0x695312DC, 0x1E54224A, 0x6323D60F, 0xFA2A87B5, 0x8D2DB723, 0x13492280};
++
++bool CsIsMiximax(u32 id) {
++    return std::find(std::begin(CS_MIXIMAX_IDS), std::end(CS_MIXIMAX_IDS), id) !=
++           std::end(CS_MIXIMAX_IDS);
++}
++
 +void CsWriteRoster(std::vector<u8>& d, const std::vector<u32>& chosen,
 +                   const std::map<u32, VersusPlayer>& table) {
 +    const auto idx = CsIndexList(d);
@@ -3922,6 +3930,9 @@
 +
 +    std::vector<const VersusPlayer*> sorted;
 +    for (const auto& [id, p] : table) {
++        if (GameIndex() == 1 && CsIsMiximax(id)) {
++            continue;
++        }
 +        sorted.push_back(&p);
 +    }
 +    std::sort(sorted.begin(), sorted.end(), [](const VersusPlayer* a, const VersusPlayer* b) {
@@ -4098,6 +4109,25 @@
 +    if (std::filesystem::exists(save, ec) && !(ie3 ? IsOldVersusSave(save) : old_cs())) {
 +        if (ie3 && RepairVersusSave(save)) {
 +            LOG_INFO(Network, "Versus: repaired the 1v1 save (added players were locked in the party)");
++        }
++        if (!ie3) {
++            // v8: drop the Miximax forms (headless players) picked from the list
++            auto d = CsXor(ReadFileBytes(save));
++            if (CsValid(d)) {
++                const auto roster = CsRoster(d);
++                std::vector<u32> keep;
++                for (u32 id : roster) {
++                    if (!CsIsMiximax(id)) {
++                        keep.push_back(id);
++                    }
++                }
++                if (keep.size() != roster.size()) {
++                    CsWriteRoster(d, keep, {});
++                    WriteFileBytes(save, CsEncrypt(d));
++                    LOG_INFO(Network, "Versus: removed {} Miximax forms from the 1v1 save",
++                             roster.size() - keep.size());
++                }
++            }
 +        }
 +        return true;
 +    }
