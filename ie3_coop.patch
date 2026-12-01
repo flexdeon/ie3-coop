@@ -371,7 +371,7 @@
      LOG_INFO(Frontend, "Azahar Version: {} | {}-{}", Common::g_build_fullname, Common::g_scm_branch,
               Common::g_scm_desc);
      std::string build_variant = Common::g_build_variant;
-@@ -555,7 +628,9 @@
+@@ -555,8 +628,13 @@
      physical_devices = GetVulkanPhysicalDevices();
  #endif
  
@@ -380,9 +380,13 @@
 +        coop->AutoStart(coop_auto, game_path);
 +    } else if (!game_path.isEmpty()) {
          BootGame(game_path);
++    } else {
++        // IE Coop: start screen to choose the game
++        QTimer::singleShot(400, this, [this] { coop->ShowLauncher(); });
      }
  }
-@@ -1652,9 +1727,13 @@
+ 
+@@ -1652,9 +1730,13 @@
      game_list->SaveInterfaceLayout();
      config->Save();
  
@@ -396,7 +400,7 @@
          return;
      }
  
-@@ -1743,6 +1822,11 @@
+@@ -1743,6 +1825,11 @@
          return;
      }
  
@@ -408,7 +412,7 @@
      if (ui->action_Fullscreen->isChecked()) {
          HideFullscreen();
      }
-@@ -3100,6 +3184,14 @@
+@@ -3100,6 +3187,14 @@
          return;
      }
  
@@ -423,7 +427,7 @@
      QAction* action = qobject_cast<QAction*>(sender());
      ASSERT(action);
  
-@@ -3117,6 +3209,11 @@
+@@ -3117,6 +3212,11 @@
  }
  
  void GMainWindow::OnConfigure() {
@@ -2341,7 +2345,7 @@
 +} // namespace Core
 --- a/src/citra_qt/coop/coop.h
 +++ b/src/citra_qt/coop/coop.h
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,136 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#pragma once
@@ -2437,6 +2441,7 @@
 +    bool WriteBoostCheats(bool enabled, QString& error);
 +    bool BoostEnabled() const;
 +    QString AskRom(QWidget* parent);
++    QString RomKey() const;
 +    bool PrepareVersusStorage(std::string& dir, QString& error);
 +    void BootVersus();
 +    void OnVersusReset();
@@ -2444,7 +2449,14 @@
 +
 +public:
 +    /// Writes the chosen players (game ids) into the 1v1 save; returns how many, 0 on error.
-+    int ApplyVersusRoster(const std::set<u16>& picked, QString& error);
++    int ApplyVersusRoster(const std::set<u32>& picked, QString& error);
++    /// Startup screen: choose Inazuma Eleven 3 or Chrono Stones, then boot it.
++    void ShowLauncher();
++    /// 0 = Inazuma Eleven 3, 1 = Inazuma Eleven GO Chrono Stones.
++    int GameIndex() const;
++    QString GameName() const;
++    void SetGame(int index);
++    static int GameForProgramId(u64 program_id);
 +
 +private:
 +    QMainWindow* window;
@@ -2471,7 +2483,7 @@
 +    QTimer quit_timer;
 +};--- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,1474 @@
+@@ -0,0 +1,1839 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2483,6 +2495,7 @@
 +#endif
 +
 +#include <algorithm>
++#include <array>
 +#include <cmath>
 +#include <cstring>
 +#include <iterator>
@@ -2508,6 +2521,7 @@
 +#include <QFormLayout>
 +#include <QKeySequence>
 +#include <QHBoxLayout>
++#include <QFont>
 +#include <QLabel>
 +#include <QLineEdit>
 +#include <QListWidget>
@@ -2535,6 +2549,26 @@
 +constexpr double HID_TICK_MS = 1000.0 / 234.0;
 +constexpr int DEFAULT_DELAY_MS = 60;
 +constexpr u64 IE3_TITLE_ID = 0x00040000000F7F00ULL;
++
++// ---------------------------------------------------------------------------- games
++struct GameProfile {
++    const char* key;
++    const char* name;
++    u64 title_id;
++    const char* rom_key;
++    const char* versus_dir;
++    const char* title_low;
++    const char* main_save;
++    const char* table;
++    int max_players;
++};
++constexpr GameProfile GAMES[] = {
++    {"ie3", "Inazuma Eleven 3", 0x00040000000F7F00ULL, "rom", "ie3_1v1", "000f7f00",
++     "ina3O_save.dat", "joueurs.tsv", 100},
++    {"cs", "Inazuma Eleven GO Chrono Stones", 0x0004000000136D00ULL, "rom_cs", "cs_1v1",
++     "00136d00", "game.ie", "joueurs_cs.tsv", 112},
++};
++
 +constexpr u16 VERSUS_PORT = 24872;
 +constexpr const char* BOOST_TAG = "IE3 Coop - ";
 +
@@ -2607,6 +2641,9 @@
 +
 +QMenu* CoopController::CreateMenu(QMenuBar* bar) {
 +    QMenu* menu = bar->addMenu(tr("Coop IE3"));
++    QAction* change_game = menu->addAction(tr("Changer de jeu (IE3 / Chrono Stones)..."));
++    connect(change_game, &QAction::triggered, this, &CoopController::ShowLauncher);
++    menu->addSeparator();
 +    QAction* host = menu->addAction(tr("Héberger une partie..."));
 +    QAction* join = menu->addAction(tr("Rejoindre une partie..."));
 +    menu->addSeparator();
@@ -2773,6 +2810,9 @@
 +        error = tr("Impossible d'ouvrir la ROM :\n%1").arg(path);
 +        return false;
 +    }
++    if (const int game = GameForProgramId(program_id); game >= 0 && game != GameIndex()) {
++        SetGame(game);
++    }
 +    return true;
 +}
 +
@@ -2821,7 +2861,7 @@
 +    dialog.setWindowTitle(tr("Coop IE3 : héberger une partie"));
 +    auto* form = new QFormLayout;
 +    auto* nick = new QLineEdit(settings->value(QStringLiteral("nickname"), tr("Joueur 1")).toString());
-+    auto* rom = new QLineEdit(settings->value(QStringLiteral("rom")).toString());
++    auto* rom = new QLineEdit(settings->value(RomKey()).toString());
 +    auto* browse = new QPushButton(tr("Parcourir..."));
 +    auto* rom_row = new QHBoxLayout;
 +    rom_row->addWidget(rom);
@@ -2872,7 +2912,7 @@
 +        return;
 +    }
 +    settings->setValue(QStringLiteral("nickname"), nick->text());
-+    settings->setValue(QStringLiteral("rom"), rom->text());
++    settings->setValue(RomKey(), rom->text());
 +    settings->setValue(QStringLiteral("host_port"), port->value());
 +    settings->setValue(QStringLiteral("delay_ms"), delay->value());
 +    settings->setValue(QStringLiteral("start_together"), together->isChecked());
@@ -2893,7 +2933,7 @@
 +    dialog.setWindowTitle(tr("Coop IE3 : rejoindre une partie"));
 +    auto* form = new QFormLayout;
 +    auto* nick = new QLineEdit(settings->value(QStringLiteral("nickname"), tr("Joueur 2")).toString());
-+    auto* rom = new QLineEdit(settings->value(QStringLiteral("rom")).toString());
++    auto* rom = new QLineEdit(settings->value(RomKey()).toString());
 +    auto* browse = new QPushButton(tr("Parcourir..."));
 +    auto* rom_row = new QHBoxLayout;
 +    rom_row->addWidget(rom);
@@ -2933,7 +2973,7 @@
 +        return;
 +    }
 +    settings->setValue(QStringLiteral("nickname"), nick->text());
-+    settings->setValue(QStringLiteral("rom"), rom->text());
++    settings->setValue(RomKey(), rom->text());
 +    settings->setValue(QStringLiteral("join_address"), address->text());
 +    settings->setValue(QStringLiteral("join_port"), port->value());
 +    if (address->text().trimmed().isEmpty()) {
@@ -2981,10 +3021,18 @@
 +}
 +
 +void CoopController::AutoStart(const AutoOptions& options, const QString& rom) {
++    if (auto loader = Loader::GetLoader(rom.toStdString())) {
++        u64 program_id = 0;
++        if (loader->ReadProgramId(program_id) == Loader::ResultStatus::Success) {
++            if (const int game = GameForProgramId(program_id); game >= 0) {
++                SetGame(game);
++            }
++        }
++    }
 +    if (!options.roster.isEmpty()) {
-+        std::set<u16> picked;
++        std::set<u32> picked;
 +        for (const QString& s : options.roster.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
-+            picked.insert(static_cast<u16>(s.trimmed().toUInt()));
++            picked.insert(s.trimmed().toUInt());
 +        }
 +        QString roster_error;
 +        const int n = ApplyVersusRoster(picked, roster_error);
@@ -2999,7 +3047,7 @@
 +            LOG_ERROR(Network, "Versus auto start failed: {}", err.toStdString());
 +            return;
 +        }
-+        settings->setValue(QStringLiteral("rom"), rom);
++        settings->setValue(RomKey(), rom);
 +        BootVersus();
 +        return;
 +    }
@@ -3277,8 +3325,9 @@
 +        if (room->GetState() == Network::Room::State::Open) {
 +            room->Destroy();
 +        }
-+        if (!room->Create("IE3 Coop 1v1", "", "", port, "", 2, name, "Inazuma Eleven 3",
-+                          IE3_TITLE_ID, std::make_unique<Network::VerifyUser::NullBackend>())) {
++        const GameProfile& g = GAMES[GameIndex()];
++        if (!room->Create("IE Coop 1v1", "", "", port, "", 2, name, g.name, g.title_id,
++                          std::make_unique<Network::VerifyUser::NullBackend>())) {
 +            error = tr("Impossible de créer le salon sur le port %1 (déjà utilisé ?).").arg(port);
 +            return false;
 +        }
@@ -3347,6 +3396,18 @@
 +    return std::vector<u8>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 +}
 +
++bool WriteFileBytes(const std::filesystem::path& path, const std::vector<u8>& d) {
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
++    return static_cast<bool>(out);
++}
++
++u32 Crc32(const u8* data, std::size_t len) {
++    boost::crc_32_type c;
++    c.process_bytes(data, len);
++    return static_cast<u32>(c.checksum());
++}
++
 +// 1v1 saves made before v4 were an early story save (chapter 1): replaced by the finished one.
 +bool IsOldVersusSave(const std::filesystem::path& path) {
 +    const auto d = ReadFileBytes(path);
@@ -3355,30 +3416,22 @@
 +}
 +
 +void FixVersusChecksums(std::vector<u8>& d) {
-+    auto crc = [&](std::size_t start, std::size_t len) {
-+        boost::crc_32_type c;
-+        c.process_bytes(d.data() + start, len);
-+        return static_cast<u32>(c.checksum());
-+    };
 +    auto put = [&](std::size_t off, u32 v) { std::memcpy(d.data() + off, &v, 4); };
-+    put(0x44, crc(0xC8, 0x59A0));
-+    put(0x40, crc(0x44, 0x84));
-+    put(0x00, crc(0x04, 0x3C));
++    put(0x44, Crc32(d.data() + 0xC8, 0x59A0));
++    put(0x40, Crc32(d.data() + 0x44, 0x84));
++    put(0x00, Crc32(d.data() + 0x04, 0x3C));
 +}
 +
 +struct VersusPlayer {
-+    u16 id = 0;
++    u32 id = 0;
 +    QString name;
 +    int total = 0;
 +    u16 fp = 0, tp = 0;
-+    u32 exp = 0;
-+    u16 moves[4]{};
-+    u8 times[4]{};
++    u32 extra = 0; // IE3: experience for level 99. Chrono Stones: freedom points.
++    u32 moves[4]{};
++    u8 levels[4]{}; // IE3: times used (max level). Chrono Stones: move level.
 +};
 +
-+constexpr std::size_t PLAYER_START = 0x11F8;
-+constexpr std::size_t PLAYER_SIZE = 0x6C;
-+constexpr int MAX_PLAYERS = 100;
 +constexpr int MIN_PLAYERS = 16;
 +
 +u16 Rd16(const std::vector<u8>& d, std::size_t o) {
@@ -3388,40 +3441,63 @@
 +    d[o] = static_cast<u8>(v);
 +    d[o + 1] = static_cast<u8>(v >> 8);
 +}
++u32 Rd32(const std::vector<u8>& d, std::size_t o) {
++    u32 v;
++    std::memcpy(&v, d.data() + o, 4);
++    return v;
++}
++void Wr32(std::vector<u8>& d, std::size_t o, u32 v) {
++    std::memcpy(d.data() + o, &v, 4);
++}
 +
-+/// Rewrites the roster of a 1v1 save with the chosen players (kept players keep their data).
-+void WriteVersusRoster(std::vector<u8>& d, const std::vector<u16>& chosen,
-+                       const std::map<u16, VersusPlayer>& table) {
-+    const int old_count = std::min<int>(d[0x57], MAX_PLAYERS);
-+    std::map<u16, std::vector<u8>> old_blocks;
-+    std::vector<u8> tmpl(d.begin() + PLAYER_START, d.begin() + PLAYER_START + PLAYER_SIZE);
-+    for (int i = 0; i < old_count; ++i) {
-+        const std::size_t o = PLAYER_START + i * PLAYER_SIZE;
-+        old_blocks[Rd16(d, o + 4)] = std::vector<u8>(d.begin() + o, d.begin() + o + PLAYER_SIZE);
++// ---------------------------------------------------------------- Inazuma Eleven 3 (EUR)
++constexpr std::size_t IE3_PLAYER_START = 0x11F8;
++constexpr std::size_t IE3_PLAYER_SIZE = 0x6C;
++constexpr int IE3_MAX_PLAYERS = 100;
++
++std::vector<u32> Ie3Roster(const std::vector<u8>& d) {
++    std::vector<u32> ids;
++    for (int i = 0; i < std::min<int>(d[0x57], IE3_MAX_PLAYERS); ++i) {
++        ids.push_back(Rd16(d, IE3_PLAYER_START + i * IE3_PLAYER_SIZE + 4));
 +    }
-+    for (int i = 0; i < MAX_PLAYERS; ++i) {
-+        const std::size_t o = PLAYER_START + i * PLAYER_SIZE;
++    return ids;
++}
++
++/// Rewrites the roster of an IE3 1v1 save with the chosen players (kept players keep their data).
++void Ie3WriteRoster(std::vector<u8>& d, const std::vector<u32>& chosen,
++                    const std::map<u32, VersusPlayer>& table) {
++    const int old_count = std::min<int>(d[0x57], IE3_MAX_PLAYERS);
++    std::map<u32, std::vector<u8>> old_blocks;
++    std::vector<u8> tmpl(d.begin() + IE3_PLAYER_START,
++                         d.begin() + IE3_PLAYER_START + IE3_PLAYER_SIZE);
++    for (int i = 0; i < old_count; ++i) {
++        const std::size_t o = IE3_PLAYER_START + i * IE3_PLAYER_SIZE;
++        old_blocks[Rd16(d, o + 4)] =
++            std::vector<u8>(d.begin() + o, d.begin() + o + IE3_PLAYER_SIZE);
++    }
++    for (int i = 0; i < IE3_MAX_PLAYERS; ++i) {
++        const std::size_t o = IE3_PLAYER_START + i * IE3_PLAYER_SIZE;
 +        if (i >= static_cast<int>(chosen.size())) {
-+            std::fill(d.begin() + o, d.begin() + o + PLAYER_SIZE, u8{0});
++            std::fill(d.begin() + o, d.begin() + o + IE3_PLAYER_SIZE, u8{0});
 +            continue;
 +        }
-+        const u16 id = chosen[i];
++        const u32 id = chosen[i];
 +        std::vector<u8> b;
 +        if (const auto it = old_blocks.find(id); it != old_blocks.end()) {
 +            b = it->second;
 +        } else {
 +            const VersusPlayer& p = table.at(id);
 +            b = tmpl;
-+            std::memcpy(b.data(), &p.exp, 4);
-+            Wr16(b, 0x04, id);
++            std::memcpy(b.data(), &p.extra, 4);
++            Wr16(b, 0x04, static_cast<u16>(id));
 +            Wr16(b, 0x06, 0);
 +            Wr16(b, 0x18, 20);
 +            Wr16(b, 0x1A, 20);
 +            Wr16(b, 0x34, p.fp);
 +            Wr16(b, 0x36, p.tp);
 +            for (int k = 0; k < 6; ++k) {
-+                Wr16(b, 0x38 + 2 * k, k < 4 ? p.moves[k] : 0);
-+                b[0x44 + k] = k < 4 && p.moves[k] ? p.times[k] : 0;
++                Wr16(b, 0x38 + 2 * k, k < 4 ? static_cast<u16>(p.moves[k]) : 0);
++                b[0x44 + k] = k < 4 && p.moves[k] ? p.levels[k] : 0;
 +            }
 +            b[0x4A] = 99;
 +            b[0x5B] = 0x00; // a free member: can be swapped in and out of the team
@@ -3432,9 +3508,9 @@
 +    }
 +    d[0x57] = static_cast<u8>(chosen.size());
 +    // Team lists and the title-screen party only reference players of the roster
-+    const std::set<u16> roster(chosen.begin(), chosen.end());
++    const std::set<u32> roster(chosen.begin(), chosen.end());
 +    auto fix_list = [&](std::size_t off, int n) {
-+        std::set<u16> used;
++        std::set<u32> used;
 +        for (int k = 0; k < n; ++k) {
 +            const u16 v = Rd16(d, off + 2 * k);
 +            if (v && roster.count(v)) {
@@ -3453,7 +3529,7 @@
 +            if (next == chosen.end()) {
 +                break;
 +            }
-+            Wr16(d, off + 2 * k, *next);
++            Wr16(d, off + 2 * k, static_cast<u16>(*next));
 +            used.insert(*next);
 +        }
 +    };
@@ -3466,8 +3542,217 @@
 +    FixVersusChecksums(d);
 +}
 +
-+std::map<u16, VersusPlayer> LoadVersusTable(const QString& path) {
-+    std::map<u16, VersusPlayer> table;
++// ------------------------------------------------- Inazuma Eleven GO Chrono Stones (EUR)
++// game.ie is encrypted with Level-5's XORShift scheme (seed in the last 4 bytes) and ends with
++// the CRC32 of the encrypted data. Player blocks: 0x104 bytes at 0x5B1C sorted by "index";
++// the roster order (index list, 336 slots) is at 0x1C4E0. The game only keeps the first 112.
++constexpr std::size_t CS_PLAYER_DATA = 0x5B1C;
++constexpr std::size_t CS_PLAYER_INDEX = 0x1C4E0;
++constexpr std::size_t CS_CUSTOM_TEAM = 0x1CA60;
++constexpr std::size_t CS_BLOCK = 0x104;
++constexpr int CS_SLOTS = 336;
++constexpr int CS_MAX_PLAYERS = 112;
++
++constexpr u16 CS_ODD_PRIMES[256] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997, 1009, 1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051, 1061, 1063, 1069, 1087, 1091, 1093, 1097, 1103, 1109, 1117, 1123, 1129, 1151, 1153, 1163, 1171, 1181, 1187, 1193, 1201, 1213, 1217, 1223, 1229, 1231, 1237, 1249, 1259, 1277, 1279, 1283, 1289, 1291, 1297, 1301, 1303, 1307, 1319, 1321, 1327, 1361, 1367, 1373, 1381, 1399, 1409, 1423, 1427, 1429, 1433, 1439, 1447, 1451, 1453, 1459, 1471, 1481, 1483, 1487, 1489, 1493, 1499, 1511, 1523, 1531, 1543, 1549, 1553, 1559, 1567, 1571, 1579, 1583, 1597, 1601, 1607, 1609, 1613, 1619, 1621};
++
++std::vector<u8> CsXor(const std::vector<u8>& in) {
++    std::vector<u8> out(in);
++    if (in.size() < 16) {
++        return out;
++    }
++    u64 start = Rd32(in, in.size() - 4);
++    std::array<u64, 4> st{};
++    for (int i = 0; i < 3; ++i) {
++        start = start ^ (start >> 30);
++        start = (static_cast<u64>(i) + 1 + start * (0x6C078966ULL - 1)) & 0xFFFFFFFFULL;
++        st[i] = start;
++    }
++    st[3] = 0x03DF95B3;
++    auto next = [&](u32 arg) {
++        u64 x = st[0], y = st[3];
++        st[0] = st[1];
++        st[1] = st[2];
++        st[2] = st[3];
++        x = (x ^ (x << 11)) & 0xFFFFFFFFULL;
++        x = (x ^ (x >> 8)) & 0xFFFFFFFFULL;
++        y = (y ^ (y >> 19)) & 0xFFFFFFFFULL;
++        st[3] = x ^ y;
++        return arg == 0 ? st[3] : st[3] % arg;
++    };
++    std::array<int, 256> table{};
++    for (int i = 0; i < 256; ++i) {
++        table[i] = i;
++    }
++    for (int i = 0; i < 4096; ++i) {
++        const u64 r = next(0x10000);
++        const int r1 = static_cast<int>(r & 0xFF), r2 = static_cast<int>((r >> 8) & 0xFF);
++        if (r1 != r2) {
++            const int a = table[r1], b = table[r2];
++            const int ba = table[a], bb = table[b];
++            table[a] = bb;
++            table[b] = ba;
++        }
++    }
++    u32 ka = 0;
++    for (std::size_t i = 0; i < in.size() - 8; ++i) {
++        if (i % 0x100 == 0) {
++            ka = CS_ODD_PRIMES[table[(i & 0xff00) >> 8]];
++        }
++        out[i] = static_cast<u8>(in[i] ^ table[(ka * (i + 1)) & 0xff]);
++    }
++    return out;
++}
++
++std::vector<u8> CsEncrypt(const std::vector<u8>& plain) {
++    std::vector<u8> out = CsXor(plain);
++    Wr32(out, out.size() - 8, Crc32(out.data(), out.size() - 8));
++    return out;
++}
++
++bool CsValid(const std::vector<u8>& plain) {
++    return plain.size() > CS_PLAYER_INDEX + CS_SLOTS * 4 && Rd16(plain, 4) == 0x4CF1;
++}
++
++std::vector<s32> CsIndexList(const std::vector<u8>& d) {
++    std::vector<s32> idx;
++    for (int i = 0; i < CS_SLOTS; ++i) {
++        const s32 v = static_cast<s32>(Rd32(d, CS_PLAYER_INDEX + i * 4));
++        if (v != 0) {
++            idx.push_back(v);
++        }
++    }
++    return idx;
++}
++
++std::map<s32, std::vector<u8>> CsBlocks(const std::vector<u8>& d, std::size_t count) {
++    std::map<s32, std::vector<u8>> blocks;
++    for (std::size_t i = 0; i < count && i < static_cast<std::size_t>(CS_SLOTS); ++i) {
++        const std::size_t o = CS_PLAYER_DATA + i * CS_BLOCK;
++        blocks[static_cast<s32>(Rd32(d, o))] = std::vector<u8>(d.begin() + o, d.begin() + o + CS_BLOCK);
++    }
++    return blocks;
++}
++
++std::vector<u32> CsRoster(const std::vector<u8>& d) {
++    const auto idx = CsIndexList(d);
++    const auto blocks = CsBlocks(d, idx.size());
++    std::vector<u32> ids;
++    for (s32 i : idx) {
++        if (const auto it = blocks.find(i); it != blocks.end()) {
++            ids.push_back(Rd32(it->second, 4));
++        }
++        if (ids.size() >= static_cast<std::size_t>(CS_MAX_PLAYERS)) {
++            break;
++        }
++    }
++    return ids;
++}
++
++void CsWriteRoster(std::vector<u8>& d, const std::vector<u32>& chosen,
++                   const std::map<u32, VersusPlayer>& table) {
++    const auto idx = CsIndexList(d);
++    const auto blocks = CsBlocks(d, idx.size());
++    std::map<u32, std::pair<s32, std::vector<u8>>> by_id; // kept players keep index and data
++    for (s32 i : idx) {
++        if (const auto it = blocks.find(i); it != blocks.end()) {
++            by_id.emplace(Rd32(it->second, 4), std::make_pair(i, it->second));
++        }
++    }
++    std::set<s32> used;
++    s32 last = 0;
++    for (u32 id : chosen) {
++        if (const auto it = by_id.find(id); it != by_id.end()) {
++            used.insert(it->second.first);
++            last = std::max(last, it->second.first);
++        }
++    }
++    auto next_index = [](s32 v) {
++        const u32 lo = ((static_cast<u32>(v) & 0xFFFF) + 1) & 0xFFFF;
++        const u32 hi = (((static_cast<u32>(v) >> 16) & 0xFFFF) + 1) & 0xFFFF;
++        return static_cast<s32>((hi << 16) | lo);
++    };
++    std::vector<s32> order;
++    std::map<s32, std::vector<u8>> out_blocks;
++    for (u32 id : chosen) {
++        if (const auto it = by_id.find(id); it != by_id.end()) {
++            order.push_back(it->second.first);
++            out_blocks[it->second.first] = it->second.second;
++            continue;
++        }
++        const VersusPlayer& p = table.at(id);
++        s32 v = next_index(last);
++        while (used.count(v) || v == 0) {
++            v = next_index(v);
++        }
++        used.insert(v);
++        last = v;
++        std::vector<u8> b(CS_BLOCK, 0);
++        Wr32(b, 0x00, static_cast<u32>(v));
++        Wr32(b, 0x04, id);
++        Wr16(b, 0x0C, p.fp);
++        Wr16(b, 0x0E, p.tp);
++        Wr16(b, 0x10, static_cast<u16>(p.extra));
++        b[0x12] = 99; // level
++        for (int k = 0; k < 4; ++k) {
++            if (p.moves[k] == 0) {
++                continue;
++            }
++            const std::size_t o = 0x58 + k * 12;
++            Wr32(b, o, p.moves[k]);
++            b[o + 4] = std::max<u8>(1, p.levels[k]);
++            b[o + 5] = 0;
++            Wr32(b, o + 6, 1); // learned
++        }
++        order.push_back(v);
++        out_blocks[v] = std::move(b);
++    }
++    for (int i = 0; i < CS_SLOTS; ++i) {
++        Wr32(d, CS_PLAYER_INDEX + i * 4,
++             i < static_cast<int>(order.size()) ? static_cast<u32>(order[i]) : 0);
++    }
++    int slot = 0;
++    for (const auto& [index, b] : out_blocks) { // sorted by index, as the game expects
++        std::copy(b.begin(), b.end(), d.begin() + CS_PLAYER_DATA + slot * CS_BLOCK);
++        ++slot;
++    }
++    for (; slot < CS_SLOTS; ++slot) {
++        std::fill(d.begin() + CS_PLAYER_DATA + slot * CS_BLOCK,
++                  d.begin() + CS_PLAYER_DATA + (slot + 1) * CS_BLOCK, u8{0});
++    }
++    // The custom team references players by index: drop the ones that are gone
++    const std::set<s32> roster(order.begin(), order.end());
++    std::set<s32> in_team;
++    for (int k = 0; k < 16; ++k) {
++        const s32 v = static_cast<s32>(Rd32(d, CS_CUSTOM_TEAM + k * 4));
++        if (v != 0 && roster.count(v)) {
++            in_team.insert(v);
++        }
++    }
++    auto pick = order.begin();
++    for (int k = 0; k < 16; ++k) {
++        const s32 v = static_cast<s32>(Rd32(d, CS_CUSTOM_TEAM + k * 4));
++        if (v != 0 && roster.count(v)) {
++            continue;
++        }
++        while (pick != order.end() && in_team.count(*pick)) {
++            ++pick;
++        }
++        const s32 repl = pick != order.end() ? *pick : 0;
++        if (repl != 0) {
++            in_team.insert(repl);
++        }
++        Wr32(d, CS_CUSTOM_TEAM + k * 4, static_cast<u32>(repl));
++    }
++}
++
++std::string VersusDataDir(const std::string& sdmc_root, const GameProfile& g) {
++    return sdmc_root + "Nintendo 3DS/00000000000000000000000000000000/"
++                       "00000000000000000000000000000000/title/00040000/" +
++           g.title_low + "/data/";
++}
++
++std::map<u32, VersusPlayer> LoadVersusTable(const QString& path) {
++    std::map<u32, VersusPlayer> table;
 +    QFile f(path);
 +    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
 +        return table;
@@ -3482,15 +3767,15 @@
 +            continue;
 +        }
 +        VersusPlayer p;
-+        p.id = static_cast<u16>(c[0].toUInt());
++        p.id = c[0].toUInt();
 +        p.name = c[1];
 +        p.total = c[2].toInt();
 +        p.fp = static_cast<u16>(c[3].toUInt());
 +        p.tp = static_cast<u16>(c[4].toUInt());
-+        p.exp = c[5].toUInt();
++        p.extra = c[5].toUInt();
 +        for (int k = 0; k < 4; ++k) {
-+            p.moves[k] = static_cast<u16>(c[6 + k].toUInt());
-+            p.times[k] = static_cast<u8>(c[10 + k].toUInt());
++            p.moves[k] = c[6 + k].toUInt();
++            p.levels[k] = static_cast<u8>(c[10 + k].toUInt());
 +        }
 +        table[p.id] = p;
 +    }
@@ -3498,42 +3783,115 @@
 +}
 +} // namespace
 +
++int CoopController::GameIndex() const {
++    return settings->value(QStringLiteral("game")).toString() == QStringLiteral("cs") ? 1 : 0;
++}
++
++QString CoopController::GameName() const {
++    return QString::fromLatin1(GAMES[GameIndex()].name);
++}
++
++void CoopController::SetGame(int index) {
++    settings->setValue(QStringLiteral("game"), QString::fromLatin1(GAMES[index].key));
++    UpdateStatus();
++}
++
++int CoopController::GameForProgramId(u64 program_id) {
++    for (int i = 0; i < static_cast<int>(std::size(GAMES)); ++i) {
++        if (GAMES[i].title_id == program_id) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++QString CoopController::RomKey() const {
++    return QString::fromLatin1(GAMES[GameIndex()].rom_key);
++}
++
++void CoopController::ShowLauncher() {
++    QDialog dlg(window);
++    dlg.setWindowTitle(tr("IE Coop : choisis ton jeu"));
++    auto* layout = new QVBoxLayout(&dlg);
++    auto* title = new QLabel(tr("À quel jeu voulez-vous jouer ?"), &dlg);
++    QFont big = title->font();
++    big.setPointSize(big.pointSize() + 4);
++    title->setFont(big);
++    layout->addWidget(title);
++    int chosen = -1;
++    for (int i = 0; i < static_cast<int>(std::size(GAMES)); ++i) {
++        auto* b = new QPushButton(QString::fromLatin1(GAMES[i].name), &dlg);
++        b->setMinimumHeight(56);
++        b->setFont(big);
++        if (i == GameIndex()) {
++            b->setDefault(true);
++        }
++        connect(b, &QPushButton::clicked, &dlg, [&dlg, &chosen, i] {
++            chosen = i;
++            dlg.accept();
++        });
++        layout->addWidget(b);
++    }
++    layout->addWidget(new QLabel(
++        tr("Tu peux changer plus tard : menu Coop IE3 > « Changer de jeu... »."), &dlg));
++    if (dlg.exec() != QDialog::Accepted || chosen < 0) {
++        return;
++    }
++    if (IsSessionActive() || VersusActive()) {
++        ShowMessage(tr("Changer de jeu"), tr("Quitte d'abord la session en cours."), true);
++        return;
++    }
++    SetGame(chosen);
++    const QString rom = AskRom(window);
++    if (rom.isEmpty()) {
++        return;
++    }
++    rom_path = rom;
++    if (is_running()) {
++        stop_game();
++    }
++    boot_game(rom);
++}
++
 +void CoopController::OnVersusPickPlayers() {
 +    if (versus_storage || VersusActive()) {
 +        ShowMessage(tr("Match 1v1"), tr("Quitte d'abord le salon 1v1 (le jeu doit être arrêté)."),
 +                    true);
 +        return;
 +    }
++    const GameProfile& g = GAMES[GameIndex()];
++    const int max_players = g.max_players;
 +    std::string dir;
 +    QString error;
 +    if (!PrepareVersusStorage(dir, error)) {
 +        ShowMessage(tr("Match 1v1"), error, true);
 +        return;
 +    }
-+    const auto save_path = ToFsPath(dir +
-+                                    "Nintendo 3DS/00000000000000000000000000000000/"
-+                                    "00000000000000000000000000000000/title/00040000/000f7f00/"
-+                                    "data/00000001/ina3O_save.dat");
++    const auto save_path = ToFsPath(VersusDataDir(dir, g) + "00000001/" + g.main_save);
 +    std::vector<u8> d = ReadFileBytes(save_path);
++    if (GameIndex() == 1) {
++        d = CsXor(d);
++    }
 +    const auto table = LoadVersusTable(QCoreApplication::applicationDirPath() +
-+                                       QStringLiteral("/ie3_1v1/joueurs.tsv"));
-+    if (d.size() < 0x10000 || table.empty()) {
++                                       QStringLiteral("/%1/%2")
++                                           .arg(QString::fromLatin1(g.versus_dir),
++                                                QString::fromLatin1(g.table)));
++    const bool ok_save = GameIndex() == 1 ? CsValid(d) : d.size() >= 0x10000;
++    if (!ok_save || table.empty()) {
 +        ShowMessage(tr("Match 1v1"), tr("Sauvegarde 1v1 ou liste des joueurs introuvable."), true);
 +        return;
 +    }
-+    std::vector<u16> current;
-+    for (int i = 0; i < std::min<int>(d[0x57], MAX_PLAYERS); ++i) {
-+        current.push_back(Rd16(d, PLAYER_START + i * PLAYER_SIZE + 4));
-+    }
-+    const std::set<u16> current_set(current.begin(), current.end());
++    const std::vector<u32> current = GameIndex() == 1 ? CsRoster(d) : Ie3Roster(d);
++    const std::set<u32> current_set(current.begin(), current.end());
 +
 +    QDialog dlg(window);
-+    dlg.setWindowTitle(tr("Match 1v1 : mes 100 joueurs"));
++    dlg.setWindowTitle(tr("Match 1v1 : mes %1 joueurs (%2)").arg(max_players).arg(GameName()));
 +    dlg.resize(520, 640);
 +    auto* layout = new QVBoxLayout(&dlg);
 +    layout->addWidget(new QLabel(
-+        tr("Coche jusqu'à 100 joueurs (limite du jeu). Ils seront niveau 99 avec leurs "
-+           "techniques au maximum. Ta vraie sauvegarde n'est pas touchée."),
++        tr("Coche jusqu'à %1 joueurs (limite du jeu). Ils seront niveau 99 avec leurs "
++           "techniques au maximum. Ta vraie sauvegarde n'est pas touchée.")
++            .arg(max_players),
 +        &dlg));
 +    auto* search = new QLineEdit(&dlg);
 +    search->setPlaceholderText(tr("Rechercher un joueur..."));
@@ -3543,7 +3901,7 @@
 +    auto* count_label = new QLabel(&dlg);
 +    layout->addWidget(count_label);
 +    auto* row = new QHBoxLayout();
-+    auto* best = new QPushButton(tr("Les 100 plus forts"), &dlg);
++    auto* best = new QPushButton(tr("Les %1 plus forts").arg(max_players), &dlg);
 +    auto* only_checked = new QCheckBox(tr("Voir seulement mes joueurs"), &dlg);
 +    auto* none = new QPushButton(tr("Tout décocher"), &dlg);
 +    row->addWidget(best);
@@ -3574,8 +3932,12 @@
 +        for (int i = 0; i < list->count(); ++i) {
 +            checked += list->item(i)->checkState() == Qt::Checked;
 +        }
-+        count_label->setText(tr("%1 / 100 joueurs choisis (minimum %2)").arg(checked).arg(MIN_PLAYERS));
-+        buttons->button(QDialogButtonBox::Ok)->setEnabled(checked >= MIN_PLAYERS && checked <= MAX_PLAYERS);
++        count_label->setText(tr("%1 / %2 joueurs choisis (minimum %3)")
++                                 .arg(checked)
++                                 .arg(max_players)
++                                 .arg(MIN_PLAYERS));
++        buttons->button(QDialogButtonBox::Ok)
++            ->setEnabled(checked >= MIN_PLAYERS && checked <= max_players);
 +    };
 +    auto refilter = [&] {
 +        const QString q = search->text().trimmed();
@@ -3587,10 +3949,11 @@
 +    };
 +    recount();
 +    QObject::connect(list, &QListWidget::itemChanged, &dlg, [&](QListWidgetItem* it) {
-+        if (it->checkState() == Qt::Checked && checked >= MAX_PLAYERS) {
++        if (it->checkState() == Qt::Checked && checked >= max_players) {
 +            const QSignalBlocker block(list);
 +            it->setCheckState(Qt::Unchecked);
-+            count_label->setText(tr("100 joueurs maximum : décoche quelqu'un d'abord."));
++            count_label->setText(
++                tr("%1 joueurs maximum : décoche quelqu'un d'abord.").arg(max_players));
 +            return;
 +        }
 +        recount();
@@ -3609,9 +3972,9 @@
 +        std::vector<const VersusPlayer*> by_total = sorted;
 +        std::stable_sort(by_total.begin(), by_total.end(),
 +                         [](const VersusPlayer* a, const VersusPlayer* b) { return a->total > b->total; });
-+        std::set<u16> top;
++        std::set<u32> top;
 +        for (const VersusPlayer* p : by_total) {
-+            if (top.size() >= static_cast<std::size_t>(MAX_PLAYERS)) {
++            if (top.size() >= static_cast<std::size_t>(max_players)) {
 +                break;
 +            }
 +            top.insert(p->id);
@@ -3619,9 +3982,8 @@
 +        const QSignalBlocker block(list);
 +        for (int i = 0; i < list->count(); ++i) {
 +            auto* it = list->item(i);
-+            it->setCheckState(top.count(static_cast<u16>(it->data(Qt::UserRole).toUInt()))
-+                                  ? Qt::Checked
-+                                  : Qt::Unchecked);
++            it->setCheckState(top.count(it->data(Qt::UserRole).toUInt()) ? Qt::Checked
++                                                                        : Qt::Unchecked);
 +        }
 +        recount();
 +        refilter();
@@ -3631,63 +3993,64 @@
 +    if (dlg.exec() != QDialog::Accepted) {
 +        return;
 +    }
-+    std::set<u16> picked;
++    std::set<u32> picked;
 +    for (int i = 0; i < list->count(); ++i) {
 +        if (list->item(i)->checkState() == Qt::Checked) {
-+            picked.insert(static_cast<u16>(list->item(i)->data(Qt::UserRole).toUInt()));
++            picked.insert(list->item(i)->data(Qt::UserRole).toUInt());
 +        }
 +    }
 +    QString write_error;
 +    const int written = ApplyVersusRoster(picked, write_error);
 +    ShowMessage(tr("Match 1v1"),
-+                written > 0 ? tr("C'est enregistré : %1 joueurs dans ta sauvegarde 1v1.\nDans le jeu : "
-+                                 "Connect > Organiser l'équipe pour les mettre sur le terrain.")
++                written > 0 ? tr("C'est enregistré : %1 joueurs dans ta sauvegarde 1v1 (%2).")
 +                                  .arg(written)
++                                  .arg(GameName())
 +                            : write_error,
 +                written <= 0);
 +}
 +
-+int CoopController::ApplyVersusRoster(const std::set<u16>& picked, QString& error) {
++int CoopController::ApplyVersusRoster(const std::set<u32>& picked, QString& error) {
++    const GameProfile& g = GAMES[GameIndex()];
++    const bool cs = GameIndex() == 1;
 +    std::string dir;
 +    if (!PrepareVersusStorage(dir, error)) {
 +        return 0;
 +    }
-+    const auto save_path = ToFsPath(dir +
-+                                    "Nintendo 3DS/00000000000000000000000000000000/"
-+                                    "00000000000000000000000000000000/title/00040000/000f7f00/"
-+                                    "data/00000001/ina3O_save.dat");
++    const auto save_path = ToFsPath(VersusDataDir(dir, g) + "00000001/" + g.main_save);
 +    std::vector<u8> d = ReadFileBytes(save_path);
++    if (cs) {
++        d = CsXor(d);
++    }
 +    const auto table = LoadVersusTable(QCoreApplication::applicationDirPath() +
-+                                       QStringLiteral("/ie3_1v1/joueurs.tsv"));
-+    if (d.size() < 0x10000 || table.empty()) {
++                                       QStringLiteral("/%1/%2")
++                                           .arg(QString::fromLatin1(g.versus_dir),
++                                                QString::fromLatin1(g.table)));
++    if ((cs ? !CsValid(d) : d.size() < 0x10000) || table.empty()) {
 +        error = tr("Sauvegarde 1v1 ou liste des joueurs introuvable.");
 +        return 0;
 +    }
-+    std::vector<u16> current;
-+    for (int i = 0; i < std::min<int>(d[0x57], MAX_PLAYERS); ++i) {
-+        current.push_back(Rd16(d, PLAYER_START + i * PLAYER_SIZE + 4));
-+    }
-+    const std::set<u16> current_set(current.begin(), current.end());
-+    for (u16 id : picked) {
-+        if (!table.count(id)) {
++    const std::vector<u32> current = cs ? CsRoster(d) : Ie3Roster(d);
++    const std::set<u32> current_set(current.begin(), current.end());
++    for (u32 id : picked) {
++        if (!table.count(id) && !current_set.count(id)) {
 +            error = tr("Joueur inconnu : %1").arg(id);
 +            return 0;
 +        }
 +    }
 +    if (picked.size() < static_cast<std::size_t>(MIN_PLAYERS) ||
-+        picked.size() > static_cast<std::size_t>(MAX_PLAYERS)) {
-+        error = tr("Il faut entre %1 et 100 joueurs.").arg(MIN_PLAYERS);
++        picked.size() > static_cast<std::size_t>(g.max_players)) {
++        error = tr("Il faut entre %1 et %2 joueurs.").arg(MIN_PLAYERS).arg(g.max_players);
 +        return 0;
 +    }
 +    // Kept players stay in their order, new ones follow (strongest first)
-+    std::vector<u16> chosen;
-+    for (u16 id : current) {
++    std::vector<u32> chosen;
++    for (u32 id : current) {
 +        if (picked.count(id)) {
 +            chosen.push_back(id);
 +        }
 +    }
 +    std::vector<const VersusPlayer*> added;
-+    for (u16 id : picked) {
++    for (u32 id : picked) {
 +        if (!current_set.count(id)) {
 +            added.push_back(&table.at(id));
 +        }
@@ -3697,44 +4060,54 @@
 +    for (const VersusPlayer* p : added) {
 +        chosen.push_back(p->id);
 +    }
-+    WriteVersusRoster(d, chosen, table);
-+    std::ofstream out(save_path, std::ios::binary | std::ios::trunc);
-+    out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
-+    if (!out) {
++    if (cs) {
++        CsWriteRoster(d, chosen, table);
++        d = CsEncrypt(d);
++    } else {
++        Ie3WriteRoster(d, chosen, table);
++    }
++    if (!WriteFileBytes(save_path, d)) {
 +        error = tr("Impossible d'écrire la sauvegarde 1v1.");
 +        return 0;
 +    }
-+    LOG_INFO(Network, "Versus: wrote a roster of {} players", chosen.size());
++    LOG_INFO(Network, "Versus: wrote a roster of {} players ({})", chosen.size(), g.key);
 +    return static_cast<int>(chosen.size());
 +}
 +
 +bool CoopController::PrepareVersusStorage(std::string& dir, QString& error) {
++    const GameProfile& g = GAMES[GameIndex()];
 +    dir = FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "sdmc_1v1/";
-+    const std::string data_dir = dir +
-+                                 "Nintendo 3DS/00000000000000000000000000000000/"
-+                                 "00000000000000000000000000000000/title/00040000/000f7f00/data/";
-+    const auto save = ToFsPath(data_dir + "00000001/ina3O_save.dat");
++    const std::string data_dir = VersusDataDir(dir, g);
++    const auto save = ToFsPath(data_dir + "00000001/" + g.main_save);
 +    std::error_code ec;
-+    if (std::filesystem::exists(save, ec) && !IsOldVersusSave(save)) {
-+        if (RepairVersusSave(save)) {
++    const bool ie3 = GameIndex() == 0;
++    if (std::filesystem::exists(save, ec) && !(ie3 && IsOldVersusSave(save))) {
++        if (ie3 && RepairVersusSave(save)) {
 +            LOG_INFO(Network, "Versus: repaired the 1v1 save (added players were locked in the party)");
 +        }
 +        return true;
 +    }
-+    const std::string src_dir =
-+        QCoreApplication::applicationDirPath().toStdString() + "/ie3_1v1/";
-+    const auto src_save = ToFsPath(src_dir + "ina3O_save.dat");
-+    const auto src_meta = ToFsPath(src_dir + "00000001.metadata");
-+    if (!std::filesystem::exists(src_save, ec) || !std::filesystem::exists(src_meta, ec)) {
-+        error = tr("Sauvegarde 1v1 introuvable (dossier ie3_1v1 à côté de azahar.exe).");
++    const auto src_dir =
++        ToFsPath(QCoreApplication::applicationDirPath().toStdString() + "/" + g.versus_dir);
++    if (!std::filesystem::exists(src_dir / g.main_save, ec) ||
++        !std::filesystem::exists(src_dir / "00000001.metadata", ec)) {
++        error = tr("Sauvegarde 1v1 introuvable (dossier %1 à côté de azahar.exe).")
++                    .arg(QString::fromLatin1(g.versus_dir));
 +        return false;
 +    }
 +    std::filesystem::create_directories(ToFsPath(data_dir + "00000001"), ec);
-+    std::filesystem::copy_file(src_save, save, std::filesystem::copy_options::overwrite_existing,
-+                               ec);
-+    if (!ec) {
-+        std::filesystem::copy_file(src_meta, ToFsPath(data_dir + "00000001.metadata"),
++    for (const auto& entry : std::filesystem::directory_iterator(src_dir, ec)) {
++        const auto name = entry.path().filename();
++        if (!entry.is_regular_file() || name.extension() == ".tsv") {
++            continue;
++        }
++        const auto dst = name == "00000001.metadata" ? ToFsPath(data_dir) / name
++                                                     : ToFsPath(data_dir + "00000001") / name;
++        std::filesystem::copy_file(entry.path(), dst,
 +                                   std::filesystem::copy_options::overwrite_existing, ec);
++        if (ec) {
++            break;
++        }
 +    }
 +    if (ec) {
 +        error = tr("Impossible d'installer la sauvegarde 1v1 : %1")
@@ -3762,24 +4135,28 @@
 +    if (versus_storage) {
 +        return;
 +    }
-+    const auto dir = ToFsPath(FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "sdmc_1v1");
++    const GameProfile& g = GAMES[GameIndex()];
++    const auto dir = ToFsPath(FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "sdmc_1v1/" +
++                              "Nintendo 3DS/00000000000000000000000000000000/"
++                              "00000000000000000000000000000000/title/00040000/" +
++                              g.title_low);
 +    std::error_code ec;
 +    std::filesystem::remove_all(dir, ec);
 +    ShowMessage(tr("Match 1v1"),
 +                ec ? tr("Impossible d'effacer : %1").arg(QString::fromStdString(ec.message()))
-+                   : tr("La sauvegarde 1v1 sera réinstallée (jeu terminé, 100 joueurs niveau 99) au "
-+                        "prochain match 1v1."),
++                   : tr("La sauvegarde 1v1 de %1 sera réinstallée au prochain match 1v1.")
++                         .arg(GameName()),
 +                bool(ec));
 +}
 +
 +QString CoopController::AskRom(QWidget* parent) {
-+    QString rom = settings->value(QStringLiteral("rom")).toString();
++    QString rom = settings->value(RomKey()).toString();
 +    if (rom.isEmpty() || !std::filesystem::exists(ToFsPath(rom.toStdString()))) {
 +        rom = QFileDialog::getOpenFileName(
-+            parent, tr("Choisir la ROM"), QString(),
++            parent, tr("Choisir la ROM de %1").arg(GameName()), QString(),
 +            tr("ROM 3DS (*.3ds *.cci *.cxi *.3dsx *.app *.zcci *.zcxi);;Tous (*)"));
 +        if (!rom.isEmpty()) {
-+            settings->setValue(QStringLiteral("rom"), rom);
++            settings->setValue(RomKey(), rom);
 +        }
 +    }
 +    return rom;
