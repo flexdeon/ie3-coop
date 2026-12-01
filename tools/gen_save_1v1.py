@@ -74,6 +74,7 @@ for i, (total, pid, name) in enumerate(chosen):
         b[0x44 + k] = max_times(growth.get(move_name.get(mid, ''), '')) if mid else 0
     b[0x4A] = 99
     if i >= n_base:
+        b[0x5B] = 0x10  # not a story-required member (0x15 = captain)
         b[0x57] = (i + 1) & 0xFF
         b[0x58] = (i + 1) & 0xFF
     d[START + i * LEN:START + (i + 1) * LEN] = b
