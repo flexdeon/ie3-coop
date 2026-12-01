@@ -452,7 +452,7 @@
  
      LedWidget* notification_led = nullptr;--- a/src/core/netplay.h
 +++ b/src/core/netplay.h
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,284 @@
 +// IE3 Coop: lockstep input netplay for Azahar.
 +// Both peers run the same title from the same save data and the same forced
 +// deterministic settings, and exchange their inputs for every HID pad update.
@@ -573,6 +573,11 @@
 +    void RequestSync();
 +    /// Back to free mode: each player continues alone.
 +    void RequestFree();
++    /// Emulation speed for both players (percent, 0 = unlimited). Sent to the other player.
++    void SetSharedSpeed(u32 percent);
++    u32 GetSharedSpeed() const {
++        return shared_speed.load();
++    }
 +
 +    /// Emulation thread, at a frame boundary with no pending async operation. Returns true when
 +    /// a save state was captured or loaded.
@@ -634,6 +639,8 @@
 +    }
 +
 +private:
++    std::atomic<u32> shared_speed{100};
++    static void ApplySpeed(u32 percent);
 +    NetplayInput raw_p1{};
 +    NetplayInput raw_p2{};
 +    Netplay();
@@ -731,7 +738,7 @@
 +
 +} // namespace Core--- a/src/core/netplay.cpp
 +++ b/src/core/netplay.cpp
-@@ -0,0 +1,1569 @@
+@@ -0,0 +1,1600 @@
 +// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
 +
 +#include <algorithm>
@@ -771,6 +778,7 @@
 +    PKT_SYNC_STATE = 7,
 +    PKT_SYNC_READY = 8,
 +    PKT_FREE = 9,
++    PKT_SPEED = 10,
 +};
 +
 +class Writer {
@@ -1547,6 +1555,16 @@
 +        }
 +        return;
 +    }
++    case PKT_SPEED: {
++        const u32 percent = r.U32();
++        if (r.ok && percent <= 1000) {
++            shared_speed = percent;
++            ApplySpeed(percent);
++            Emit(Event::Info, percent == 0 ? std::string("Vitesse du jeu : maximum")
++                                           : fmt::format("Vitesse du jeu : {} %", percent));
++        }
++        return;
++    }
 +    case PKT_BYE:
 +        Emit(Event::Info, "L'autre joueur quitte la session.");
 +        return;
@@ -2009,6 +2027,9 @@
 +}
 +
 +void Netplay::RestoreSettings() {
++    if (shared_speed.exchange(100) != 100) {
++        ApplySpeed(100);
++    }
 +    if (!settings_applied || !saved) {
 +        settings_applied = false;
 +        deterministic = false;
@@ -2068,6 +2089,23 @@
 +    if (role.load() != Role::None && connected.load()) {
 +        sync_requested = true;
 +    }
++}
++
++void Netplay::ApplySpeed(u32 percent) {
++    Settings::temporary_frame_limit = static_cast<double>(percent);
++    Settings::is_temporary_frame_limit = percent != 100;
++}
++
++void Netplay::SetSharedSpeed(u32 percent) {
++    percent = std::min<u32>(percent, 1000);
++    shared_speed = percent;
++    ApplySpeed(percent);
++    Writer w;
++    w.U8(PKT_SPEED);
++    w.U32(percent);
++    Send(std::move(w.buf));
++    Emit(Event::Info, percent == 0 ? std::string("Vitesse du jeu : maximum")
++                                   : fmt::format("Vitesse du jeu : {} %", percent));
 +}
 +
 +void Netplay::RequestFree() {
@@ -2433,7 +2471,7 @@
 +    QTimer quit_timer;
 +};--- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,1423 @@
+@@ -0,0 +1,1474 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2444,6 +2482,7 @@
 +#pragma comment(lib, "ws2_32.lib")
 +#endif
 +
++#include <algorithm>
 +#include <cmath>
 +#include <cstring>
 +#include <iterator>
@@ -2457,6 +2496,7 @@
 +#include <QSignalBlocker>
 +#include <boost/crc.hpp>
 +#include <sstream>
++#include <QActionGroup>
 +#include <QApplication>
 +#include <QCoreApplication>
 +#include <QDialog>
@@ -2578,6 +2618,53 @@
 +        {QKeySequence(Qt::CTRL | Qt::Key_K), QKeySequence(Qt::CTRL | Qt::Key_2)});
 +    free_mode->setShortcutContext(Qt::ApplicationShortcut);
 +    menu->addSeparator();
++    QMenu* speed_menu = menu->addMenu(tr("Vitesse du jeu (pour vous deux)"));
++    auto* speed_group = new QActionGroup(speed_menu);
++    static constexpr u32 SPEEDS[] = {100, 150, 200, 300, 0};
++    std::vector<QAction*> speed_actions;
++    for (u32 s : SPEEDS) {
++        QAction* a = speed_menu->addAction(s == 0 ? tr("Maximum") : tr("%1 %").arg(s));
++        a->setCheckable(true);
++        a->setData(s);
++        speed_group->addAction(a);
++        speed_actions.push_back(a);
++        connect(a, &QAction::triggered, this,
++                [s] { Core::Netplay::Instance().SetSharedSpeed(s); });
++    }
++    speed_menu->addSeparator();
++    QAction* faster = speed_menu->addAction(tr("Plus vite"));
++    faster->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Up));
++    faster->setShortcutContext(Qt::ApplicationShortcut);
++    QAction* slower = speed_menu->addAction(tr("Moins vite"));
++    slower->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Down));
++    slower->setShortcutContext(Qt::ApplicationShortcut);
++    auto step_speed = [](int dir) {
++        auto& np = Core::Netplay::Instance();
++        if (!np.IsConnected()) {
++            return;
++        }
++        const u32 cur = np.GetSharedSpeed();
++        int idx = 0;
++        for (int i = 0; i < 5; ++i) {
++            if (SPEEDS[i] == cur) {
++                idx = i;
++            }
++        }
++        idx = std::clamp(idx + dir, 0, 4);
++        if (SPEEDS[idx] != cur) {
++            np.SetSharedSpeed(SPEEDS[idx]);
++        }
++    };
++    connect(faster, &QAction::triggered, this, [step_speed] { step_speed(1); });
++    connect(slower, &QAction::triggered, this, [step_speed] { step_speed(-1); });
++    window->addAction(faster);
++    window->addAction(slower);
++    connect(speed_menu, &QMenu::aboutToShow, this, [speed_actions] {
++        const u32 cur = Core::Netplay::Instance().GetSharedSpeed();
++        for (QAction* a : speed_actions) {
++            a->setChecked(a->data().toUInt() == cur);
++        }
++    });
 +    QAction* leave = menu->addAction(tr("Quitter la session coop"));
 +    menu->addSeparator();
 +    QAction* vs_host = menu->addAction(tr("Match 1v1 (chacun son équipe) : créer le salon..."));
@@ -2603,7 +2690,8 @@
 +    connect(free_mode, &QAction::triggered, this, &CoopController::OnFreeMode);
 +    connect(leave, &QAction::triggered, this, &CoopController::OnLeave);
 +    connect(menu, &QMenu::aboutToShow, this,
-+            [this, host, join, leave, sync, free_mode, vs_host, vs_join, vs_leave, vs_reset, vs_pick] {
++            [this, host, join, leave, sync, free_mode, vs_host, vs_join, vs_leave, vs_reset, vs_pick,
++             speed_menu] {
 +        auto& np = Core::Netplay::Instance();
 +        const bool active = IsSessionActive();
 +        const bool versus = VersusActive();
@@ -2612,6 +2700,7 @@
 +        vs_leave->setEnabled(versus || versus_storage);
 +        vs_reset->setEnabled(!versus_storage);
 +        vs_pick->setEnabled(!versus_storage && !VersusActive());
++        speed_menu->setEnabled(Core::Netplay::Instance().IsConnected());
 +        const bool playing = in_game && np.IsConnected();
 +        host->setEnabled(!active && !versus);
 +        join->setEnabled(!active && !versus);
@@ -3875,19 +3964,22 @@
 +} // namespace IE3TwoTouch
 +} // namespace Core--- a/src/core/ie3_two_touch.cpp
 +++ b/src/core/ie3_two_touch.cpp
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,108 @@
 +// IE3 Coop: two simultaneous touch points in Inazuma Eleven 3 matches.
 +//
 +// The match touch controller of the game (ina_main3ogre.cro, method at 0x9E49EC once the module
 +// is mapped) receives one DS-style TPData {x, y, touch, validity} per frame and keeps its gesture
-+// state (pressed, dragging, gesture kind, selected player, last points) in its object at
-+// +0x29..+0x4B. A small ARM routine placed in the unused tail of the module's text segment
-+// replaces the entry of that method: when enabled, it runs the original method twice per frame,
-+// once per player, swapping a separate gesture state in and out for each one.
++// state in its object around +0x29..+0x4B. A small ARM routine placed in the unused tail of the
++// module's text segment replaces the entry of that method: when enabled, it runs the original
++// method twice per frame, once per player, each with its own copy of the gesture-private fields
++// (+0x29, +0x2A, +0x2C, +0x30..+0x47: pressed/dragging, gesture kind, selected player, points).
++// Shared fields (e.g. the +0x48 touch timer that holds the camera) stay a single copy, and
++// changes made by other game code to the private fields are applied to both players.
 +// Data block at DATA: +0 enable, +4 TPData P1, +0xC TPData P2, +0x14 owner object,
-+// +0x18 gesture state P1, +0x40 gesture state P2.
++// +0x18 state P1, +0x40 state P2, +0x68 state last written (to detect outside changes).
 +
 +#include <array>
++#include <cstring>
 +#include "core/core.h"
 +#include "core/hle/kernel/kernel.h"
 +#include "core/hle/kernel/process.h"
@@ -3901,10 +3993,10 @@
 +constexpr VAddr HOOK = 0x009E49EC;
 +constexpr VAddr TRAMP = 0x00BBF480;
 +constexpr VAddr DATA = 0x00BBF800;
-+constexpr u32 DATA_SIZE = 0x68;
++constexpr u32 DATA_SIZE = 0x8C;
 +constexpr u32 HOOK_INSN = 0xEA076AA3; // b TRAMP
 +constexpr std::array<u32, 4> ORIGINAL = {0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5D00028};
-+constexpr u8 TRAMP_CODE[] = {0xA8, 0xC0, 0x9F, 0xE5, 0x00, 0xC0, 0x9C, 0xE5, 0x00, 0x00, 0x5C, 0xE3, 0x1F, 0x00, 0x00, 0x0A, 0xF0, 0x41, 0x2D, 0xE9, 0x00, 0x40, 0xA0, 0xE1, 0x90, 0x50, 0x9F, 0xE5, 0x14, 0x60, 0x95, 0xE5, 0x04, 0x00, 0x56, 0xE1, 0x06, 0x00, 0x00, 0x0A, 0x14, 0x40, 0x85, 0xE5, 0x18, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x17, 0x00, 0x00, 0xEB, 0x40, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x14, 0x00, 0x00, 0xEB, 0x29, 0x00, 0x84, 0xE2, 0x18, 0x10, 0x85, 0xE2, 0x11, 0x00, 0x00, 0xEB, 0x04, 0x00, 0xA0, 0xE1, 0x04, 0x10, 0x85, 0xE2, 0x0C, 0x00, 0x00, 0xEB, 0x18, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x0B, 0x00, 0x00, 0xEB, 0x29, 0x00, 0x84, 0xE2, 0x40, 0x10, 0x85, 0xE2, 0x08, 0x00, 0x00, 0xEB, 0x04, 0x00, 0xA0, 0xE1, 0x0C, 0x10, 0x85, 0xE2, 0x03, 0x00, 0x00, 0xEB, 0x40, 0x00, 0x85, 0xE2, 0x29, 0x10, 0x84, 0xE2, 0x02, 0x00, 0x00, 0xEB, 0xF0, 0x81, 0xBD, 0xE8, 0xF0, 0x41, 0x2D, 0xE9, 0x35, 0x95, 0xF8, 0xEA, 0x23, 0x20, 0xA0, 0xE3, 0x01, 0x30, 0xD1, 0xE4, 0x01, 0x30, 0xC0, 0xE4, 0x01, 0x20, 0x52, 0xE2, 0xFB, 0xFF, 0xFF, 0x1A, 0x1E, 0xFF, 0x2F, 0xE1, 0x00, 0xF8, 0xBB, 0x00};
++constexpr u8 TRAMP_CODE[] = {0x64, 0xC1, 0x9F, 0xE5, 0x00, 0xC0, 0x9C, 0xE5, 0x00, 0x00, 0x5C, 0xE3, 0x43, 0x00, 0x00, 0x0A, 0xF0, 0x41, 0x2D, 0xE9, 0x00, 0x80, 0xA0, 0xE1, 0x29, 0x40, 0x80, 0xE2, 0x48, 0x51, 0x9F, 0xE5, 0x48, 0x71, 0x9F, 0xE5, 0x14, 0x60, 0x95, 0xE5, 0x08, 0x00, 0x56, 0xE1, 0x09, 0x00, 0x00, 0x0A, 0x14, 0x80, 0x85, 0xE5, 0x18, 0x00, 0x85, 0xE2, 0x04, 0x10, 0xA0, 0xE1, 0x43, 0x00, 0x00, 0xEB, 0x40, 0x00, 0x85, 0xE2, 0x04, 0x10, 0xA0, 0xE1, 0x40, 0x00, 0x00, 0xEB, 0x68, 0x00, 0x85, 0xE2, 0x04, 0x10, 0xA0, 0xE1, 0x3D, 0x00, 0x00, 0xEB, 0x00, 0x20, 0xA0, 0xE3, 0x02, 0x30, 0xD7, 0xE7, 0x00, 0x00, 0x53, 0xE3, 0x08, 0x00, 0x00, 0x0A, 0x02, 0x30, 0xD4, 0xE7, 0x68, 0xC0, 0x85, 0xE2, 0x02, 0x60, 0xDC, 0xE7, 0x06, 0x00, 0x53, 0xE1, 0x03, 0x00, 0x00, 0x0A, 0x18, 0xC0, 0x85, 0xE2, 0x02, 0x30, 0xCC, 0xE7, 0x40, 0xC0, 0x85, 0xE2, 0x02, 0x30, 0xCC, 0xE7, 0x01, 0x20, 0x82, 0xE2, 0x23, 0x00, 0x52, 0xE3, 0xF0, 0xFF, 0xFF, 0xBA, 0x04, 0x00, 0xA0, 0xE1, 0x18, 0x10, 0x85, 0xE2, 0x20, 0x00, 0x00, 0xEB, 0x08, 0x00, 0xA0, 0xE1, 0x04, 0x10, 0x85, 0xE2, 0x1B, 0x00, 0x00, 0xEB, 0x18, 0x00, 0x85, 0xE2, 0x04, 0x10, 0xA0, 0xE1, 0x1A, 0x00, 0x00, 0xEB, 0x04, 0x00, 0xA0, 0xE1, 0x40, 0x10, 0x85, 0xE2, 0x17, 0x00, 0x00, 0xEB, 0x08, 0x00, 0xA0, 0xE1, 0x0C, 0x10, 0x85, 0xE2, 0x12, 0x00, 0x00, 0xEB, 0x40, 0x00, 0x85, 0xE2, 0x04, 0x10, 0xA0, 0xE1, 0x11, 0x00, 0x00, 0xEB, 0xB0, 0x31, 0xD5, 0xE1, 0x00, 0x00, 0x53, 0xE3, 0x04, 0x00, 0x00, 0x1A, 0xB8, 0x30, 0xD5, 0xE1, 0x00, 0x00, 0x53, 0xE3, 0x01, 0x00, 0x00, 0x0A, 0x18, 0x60, 0x85, 0xE2, 0x00, 0x00, 0x00, 0xEA, 0x40, 0x60, 0x85, 0xE2, 0x04, 0x00, 0xA0, 0xE1, 0x06, 0x10, 0xA0, 0xE1, 0x05, 0x00, 0x00, 0xEB, 0x68, 0x00, 0x85, 0xE2, 0x06, 0x10, 0xA0, 0xE1, 0x02, 0x00, 0x00, 0xEB, 0xF0, 0x81, 0xBD, 0xE8, 0xF0, 0x41, 0x2D, 0xE9, 0x11, 0x95, 0xF8, 0xEA, 0x40, 0xC0, 0x9F, 0xE5, 0x00, 0x20, 0xA0, 0xE3, 0x02, 0x30, 0xDC, 0xE7, 0x00, 0x00, 0x53, 0xE3, 0x02, 0x30, 0xD1, 0x17, 0x02, 0x30, 0xC0, 0x17, 0x01, 0x20, 0x82, 0xE2, 0x23, 0x00, 0x52, 0xE3, 0xF8, 0xFF, 0xFF, 0xBA, 0x1E, 0xFF, 0x2F, 0xE1, 0x00, 0x20, 0xA0, 0xE3, 0x02, 0x30, 0xD1, 0xE7, 0x02, 0x30, 0xC0, 0xE7, 0x01, 0x20, 0x82, 0xE2, 0x23, 0x00, 0x52, 0xE3, 0xFA, 0xFF, 0xFF, 0xBA, 0x1E, 0xFF, 0x2F, 0xE1, 0x00, 0xF8, 0xBB, 0x00, 0xF4, 0xF5, 0xBB, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
 +
 +void WriteTouch(Memory::MemorySystem& mem, const Kernel::Process& process, VAddr addr,
 +                const NetplayInput* p) {
@@ -3928,7 +4020,25 @@
 +        return; // the match module is not mapped
 +    }
 +    const u32 first = mem.Read32(*process, HOOK);
-+    if (first != HOOK_INSN) {
++    if (first == HOOK_INSN) {
++        // Already hooked (maybe by an older version, e.g. in a save state): refresh the routine
++        bool same = true;
++        for (std::size_t i = 0; i < sizeof(TRAMP_CODE); i += 4) {
++            u32 want;
++            std::memcpy(&want, TRAMP_CODE + i, 4);
++            if (mem.Read32(*process, TRAMP + static_cast<VAddr>(i)) != want) {
++                same = false;
++                break;
++            }
++        }
++        if (!same) {
++            mem.WriteBlock(*process, TRAMP, TRAMP_CODE, sizeof(TRAMP_CODE));
++            for (VAddr a = DATA; a < DATA + DATA_SIZE; a += 4) {
++                mem.Write32(*process, a, 0);
++            }
++            system.InvalidateCacheRange(TRAMP, sizeof(TRAMP_CODE));
++        }
++    } else {
 +        if (!enabled) {
 +            return;
 +        }
