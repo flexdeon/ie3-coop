@@ -4,7 +4,7 @@ import re, struct, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cs_save
 src, base, out, out_tsv = sys.argv[1:5]
-count = int(sys.argv[5]) if len(sys.argv) > 5 else 112
+count = int(sys.argv[5]) if len(sys.argv) > 5 else 336
 P = os.path.join(src, 'InazumaEleven', 'Common', 'GO')
 pl = open(os.path.join(P, 'Players', 'Players.cs'), encoding='utf-8-sig').read()
 pl = pl[pl.index('Cs = new'):]; pl = pl[:pl.index('};')]
@@ -22,14 +22,17 @@ for m in re.finditer(r'\{0x([0-9A-Fa-f]{8}), new Move\("(?:[^"\\]|\\.)*",\s*[^,]
     evo[int(m.group(1), 16)] = int(m.group(2))
 
 PLAYER_DATA, PLAYER_INDEX, MAXP, BLK = 0x5B1C, 0x1C4E0, 336, 0x104
-GAME_CAP = 112  # the game drops every player after the 112th (checked in game)
+# a chapter 1 save only shows 112 players (16 + 6 reserve pages); a finished one shows 336
 d = bytearray(cs_save.decrypt(open(base, 'rb').read()))
 assert struct.unpack_from('<H', d, 4)[0] == 0x4CF1, 'not an EUR Chrono Stones save'
+d[0x3C:0x3C + 16] = b'IE'.ljust(16, b'\0')  # player name
 index = [x for x in struct.unpack_from('<%di' % MAXP, d, PLAYER_INDEX) if x]
 blocks = {}
-for i in range(len(index)):
+for i in range(MAXP):  # a played save can have empty slots between blocks
     b = bytes(d[PLAYER_DATA + i * BLK:PLAYER_DATA + (i + 1) * BLK])
-    blocks[struct.unpack_from('<i', b, 0)[0]] = bytearray(b)
+    v = struct.unpack_from('<i', b, 0)[0]
+    if v:
+        blocks[v] = bytearray(b)
 have = set(struct.unpack_from('<I', b, 4)[0] for b in blocks.values())
 
 def max_block(b, pid):
@@ -59,15 +62,21 @@ def next_index(v):
     return ((hi & 0xFFFF) << 16) | (lo & 0xFFFF)
 
 for k in list(blocks):
-    blocks[k] = max_block(blocks[k], struct.unpack_from('<I', blocks[k], 4)[0])
+    # players already in the save: only the level (their moves already have valid counters)
+    blocks[k][0x12] = 99
 power = lambda p: sum(p['stats'][2:9])
 pool = sorted((pid for pid in players if pid not in have), key=lambda x: -power(players[x]))
 order = list(index)
-last = index[-1]
-for pid in pool[:max(0, count - len(order))]:
-    v = next_index(last)
-    while v in blocks: v = next_index(v)
-    blocks[v] = new_block(v, pid); order.append(v); last = v
+# index = (recruit counter << 16) | reserve slot; the game drops a player whose slot
+# (low 12 bits) is not below the roster capacity (112 in chapter 1, 336 when finished)
+hi_used = set((v >> 16) & 0xFFFF for v in blocks)
+free_slots = sorted(set(range(MAXP)) - set(v & 0xFFF for v in blocks))
+hi = max(hi_used) + 1
+for pid in pool[:max(0, min(count - len(order), len(free_slots)))]:
+    while hi in hi_used: hi += 1
+    v = struct.unpack('<i', struct.pack('<I', (hi << 16) | free_slots.pop(0)))[0]
+    hi_used.add(hi)
+    blocks[v] = new_block(v, pid); order.append(v)
 struct.pack_into('<%di' % MAXP, d, PLAYER_INDEX, *(order + [0] * (MAXP - len(order))))
 srt = sorted(blocks)
 for i in range(MAXP):
