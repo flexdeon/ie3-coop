@@ -2740,7 +2740,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 --- a/src/citra_qt/coop/coop.h
 +++ b/src/citra_qt/coop/coop.h
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,242 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#pragma once
@@ -2924,6 +2924,8 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    void PickPlayers() {
 +        OnVersusPickPlayers();
 +    }
++    /// Levels, stats, items and money of the 1v1 save.
++    void OpenVersusEditor(QWidget* parent);
 +    QString WaitingText() const;
 +    QString HudText(int& quality) const;
 +    bool CanChat() const;
@@ -2983,7 +2985,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +};diff -uN a/src/citra_qt/coop/coop.cpp b/src/citra_qt/coop/coop.cpp
 --- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,3019 @@
+@@ -0,0 +1,3599 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -3019,6 +3021,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +#include <QDateTime>
 +#include <QInputDialog>
 +#include <QFormLayout>
++#include <QGridLayout>
 +#include <QKeySequence>
 +#include <QHBoxLayout>
 +#include <QFont>
@@ -4719,6 +4722,85 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +// Miximax forms are not real players: no model, portrait or stamina in game
 +constexpr u32 CS_MIXIMAX_IDS[] = {0x35797189, 0xAC702033, 0xDB7710A5, 0x45138506, 0x3214B590, 0xAB1DE42A, 0xDC1AD4BC, 0x4CA5C92D, 0x3BA2F9BB, 0x5B65705E, 0x2C6240C8, 0xB56B1172, 0xC26C21E4, 0x5C08B447, 0x2B0F84D1, 0xB206D56B, 0x074F130B, 0x9E4642B1, 0xE9417227, 0x7725E784, 0x0022D712, 0x992B86A8, 0xEE2CB63E, 0x7E93ABAF, 0x09949B39, 0x695312DC, 0x1E54224A, 0x6323D60F, 0xFA2A87B5, 0x8D2DB723, 0x13492280};
 +
++
++// Adds every useful item (x99) to a Chrono Stones save: moves manuals, boosts, drinks (group 1),
++// equipment, fighting spirits, celebrations (group 2), formations, coaches, tactics, kits and
++// emblems (group 3). Existing entries keep their index (teams and players refer to them).
++struct CsItemGroup {
++    std::size_t offset;
++    int slot_count;
++    int size;
++    u32 base;
++};
++
++int CsGiveAllItems(std::vector<u8>& d, const QString& table_path) {
++    QFile f(table_path);
++    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return -1;
++    }
++    const CsItemGroup groups[4] = {{0, 0, 0, 0},
++                                   {0x14F4, 512, 12, 0x0000},
++                                   {0x2D00, 336, 16, 0x1000},
++                                   {0x420C, 800, 8, 0x2000}};
++    u32 counter = 0;
++    std::set<u32> have[4];
++    for (int gi = 1; gi <= 3; ++gi) {
++        const CsItemGroup& g = groups[gi];
++        for (int i = 0; i < g.slot_count; ++i) {
++            const std::size_t o = g.offset + static_cast<std::size_t>(i) * g.size;
++            const u32 idx = Rd32(d, o);
++            const u32 id = Rd32(d, o + 4);
++            if (id != 0) {
++                have[gi].insert(id);
++                counter = std::max(counter, idx >> 16);
++                if (gi == 1 || gi == 2) {
++                    Wr32(d, o + 8, std::max<u32>(Rd32(d, o + 8), 99));
++                }
++            }
++        }
++    }
++    int added = 0;
++    while (!f.atEnd()) {
++        const QString line = QString::fromUtf8(f.readLine());
++        if (line.startsWith(QLatin1Char('#'))) {
++            continue;
++        }
++        const QStringList c = line.trimmed().split(QLatin1Char('\t'));
++        if (c.size() < 3) {
++            continue;
++        }
++        const u32 id = c[0].toUInt();
++        const int cat = c[1].toInt();
++        const int sub = c[2].toInt();
++        if (cat < 1 || cat > 3 || have[cat].count(id)) {
++            continue;
++        }
++        if ((cat == 1 && sub == 23) || (cat == 3 && sub < 16)) {
++            continue; // scout PalPacks and story key items
++        }
++        const CsItemGroup& g = groups[cat];
++        for (int i = 0; i < g.slot_count; ++i) {
++            const std::size_t o = g.offset + static_cast<std::size_t>(i) * g.size;
++            if (Rd32(d, o + 4) != 0) {
++                continue;
++            }
++            ++counter;
++            Wr32(d, o, ((counter & 0xFFFF) << 16) | (g.base + static_cast<u32>(i)));
++            Wr32(d, o + 4, id);
++            if (cat != 3) {
++                Wr32(d, o + 8, 99);
++            }
++            if (cat == 2) {
++                Wr32(d, o + 12, 0);
++            }
++            have[cat].insert(id);
++            ++added;
++            break;
++        }
++    }
++    return added;
++}
++
 +bool CsIsMiximax(u32 id) {
 +    return std::find(std::begin(CS_MIXIMAX_IDS), std::end(CS_MIXIMAX_IDS), id) !=
 +           std::end(CS_MIXIMAX_IDS);
@@ -5477,6 +5559,506 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    }
 +    if (overlay) {
 +        overlay->AddChat(Nickname(), text, true);
++    }
++}
++
++
++namespace {
++// ---------------------------------------------------------------- 1v1 save editor
++struct EditorPlayer {
++    std::size_t offset = 0; // block offset in the decrypted save
++    u32 id = 0;
++    QString name;
++};
++
++struct Ie3Base {
++    int fp = 0, tp = 0;
++    int stat[7]{}; // kick, body, control, guard, speed, stamina, guts
++    int maxtotal = 0;
++    int exptype = 0;
++};
++
++// Trained values in the IE3 block (0x4F): kick, body, guard, control, speed, guts, stamina
++constexpr int IE3_TRAINED_POS[7] = {0, 1, 3, 2, 4, 6, 5};
++
++std::map<u32, Ie3Base> LoadIe3Base(const QString& path) {
++    std::map<u32, Ie3Base> m;
++    QFile f(path);
++    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return m;
++    }
++    while (!f.atEnd()) {
++        const QString line = QString::fromUtf8(f.readLine()).trimmed();
++        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
++            continue;
++        }
++        const QStringList c = line.split(QLatin1Char('\t'));
++        if (c.size() < 12) {
++            continue;
++        }
++        Ie3Base b;
++        b.fp = c[1].toInt();
++        b.tp = c[2].toInt();
++        for (int i = 0; i < 7; ++i) {
++            b.stat[i] = c[3 + i].toInt();
++        }
++        b.maxtotal = c[10].toInt();
++        b.exptype = c[11].toInt();
++        m[c[0].toUInt()] = b;
++    }
++    return m;
++}
++
++std::vector<std::vector<u32>> LoadIe3Exp(const QString& path) {
++    std::vector<std::vector<u32>> t;
++    QFile f(path);
++    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return t;
++    }
++    while (!f.atEnd()) {
++        const QStringList c = QString::fromUtf8(f.readLine()).trimmed().split(QLatin1Char('\t'));
++        std::vector<u32> row;
++        for (const QString& s : c) {
++            row.push_back(s.toUInt());
++        }
++        if (row.size() >= 99) {
++            t.push_back(row);
++        }
++    }
++    return t;
++}
++
++const char* EDITOR_STYLE =
++    "QDialog{background:#0b1226;} QLabel{color:#dbe6ff;font:13px 'Segoe UI';}"
++    "QListWidget{background:#0e1834;color:#e6eeff;border:1px solid #2c3d6e;font:13px 'Segoe UI';}"
++    "QListWidget::item:selected{background:#2ec4ff;color:#0a1020;}"
++    "QLineEdit,QSpinBox{background:#0e1834;color:white;border:1px solid #3a4d80;padding:4px 6px;"
++    "font:600 13px 'Segoe UI';}"
++    "QPushButton{color:#dbe6ff;background:rgba(255,255,255,0.06);border:1px solid #4a5e96;"
++    "padding:7px 12px;font:600 12px 'Segoe UI';}"
++    "QPushButton:hover{background:rgba(46,196,255,0.18);border-color:#2ec4ff;}"
++    "QPushButton#main{color:#0a1020;background:#ffb020;border:none;font:italic 900 14px 'Segoe UI';}"
++    "QPushButton#main:hover{background:#ffc85a;}";
++} // namespace
++
++void CoopController::OpenVersusEditor(QWidget* parent) {
++    if (versus_storage || VersusActive() || is_running()) {
++        ShowMessage(tr("Éditeur 1v1"), tr("Quitte d'abord le salon 1v1 (le jeu doit être arrêté)."),
++                    true);
++        return;
++    }
++    const GameProfile& g = GAMES[GameIndex()];
++    const bool cs = GameIndex() == 1;
++    std::string dir;
++    QString error;
++    if (!PrepareVersusStorage(dir, error)) {
++        ShowMessage(tr("Éditeur 1v1"), error, true);
++        return;
++    }
++    const auto save_path = ToFsPath(VersusDataDir(dir, g) + "00000001/" + g.main_save);
++    std::vector<u8> d = ReadFileBytes(save_path);
++    if (cs) {
++        d = CsXor(d);
++    }
++    const QString app = QCoreApplication::applicationDirPath() + QLatin1Char('/') +
++                        QString::fromLatin1(g.versus_dir) + QLatin1Char('/');
++    const auto table = LoadVersusTable(app + QString::fromLatin1(g.table));
++    if ((cs ? !CsValid(d) : d.size() < 0x10000) || table.empty()) {
++        ShowMessage(tr("Éditeur 1v1"), tr("Sauvegarde 1v1 ou liste des joueurs introuvable."), true);
++        return;
++    }
++    const auto ie3_base = LoadIe3Base(app + QStringLiteral("stats_ie3.tsv"));
++    const auto ie3_exp = LoadIe3Exp(app + QStringLiteral("exp_ie3.tsv"));
++
++    // Players of the save
++    std::vector<EditorPlayer> players;
++    auto name_of = [&](u32 id) {
++        const auto it = table.find(id);
++        return it != table.end() ? it->second.name : tr("Joueur %1").arg(id);
++    };
++    if (cs) {
++        std::map<s32, std::size_t> where;
++        for (int i = 0; i < CS_SLOTS; ++i) {
++            const std::size_t o = CS_PLAYER_DATA + static_cast<std::size_t>(i) * CS_BLOCK;
++            const s32 idx = static_cast<s32>(Rd32(d, o));
++            if (idx != 0) {
++                where[idx] = o;
++            }
++        }
++        for (s32 idx : CsIndexList(d)) {
++            if (const auto it = where.find(idx); it != where.end()) {
++                const u32 id = Rd32(d, it->second + 4);
++                players.push_back({it->second, id, name_of(id)});
++            }
++        }
++    } else {
++        for (int i = 0; i < d[0x57] && i < IE3_MAX_PLAYERS; ++i) {
++            const std::size_t o = IE3_PLAYER_START + static_cast<std::size_t>(i) * IE3_PLAYER_SIZE;
++            const u32 id = Rd16(d, o + 4);
++            players.push_back({o, id, name_of(id)});
++        }
++    }
++
++    QDialog dlg(parent ? parent : window);
++    dlg.setWindowTitle(tr("Éditeur 1v1 : %1").arg(GameName()));
++    dlg.setStyleSheet(QString::fromLatin1(EDITOR_STYLE));
++    dlg.resize(980, 640);
++    auto* root = new QVBoxLayout(&dlg);
++    auto* title = new QLabel(tr("ÉDITEUR 1v1  ·  %1  ·  %2 joueurs").arg(GameName().toUpper()).arg(players.size()), &dlg);
++    title->setStyleSheet(QStringLiteral("font: italic 900 20px 'Segoe UI'; color: white;"));
++    root->addWidget(title);
++    auto* body = new QHBoxLayout;
++    root->addLayout(body, 1);
++
++    auto* left = new QVBoxLayout;
++    auto* search = new QLineEdit(&dlg);
++    search->setPlaceholderText(tr("Rechercher un joueur..."));
++    left->addWidget(search);
++    auto* list = new QListWidget(&dlg);
++    left->addWidget(list, 1);
++    body->addLayout(left, 4);
++
++    auto* right = new QVBoxLayout;
++    body->addLayout(right, 6);
++    auto* player_title = new QLabel(&dlg);
++    player_title->setStyleSheet(QStringLiteral("font: italic 900 18px 'Segoe UI'; color: #ffb020;"));
++    right->addWidget(player_title);
++    auto* grid = new QGridLayout;
++    grid->setHorizontalSpacing(14);
++    right->addLayout(grid);
++
++    auto make_spin = [&](int lo, int hi) {
++        auto* s = new QSpinBox(&dlg);
++        s->setRange(lo, hi);
++        s->setMinimumWidth(90);
++        return s;
++    };
++    int row = 0;
++    grid->addWidget(new QLabel(tr("Niveau"), &dlg), row, 0);
++    QSpinBox* level = make_spin(1, 99);
++    grid->addWidget(level, row++, 1);
++    QSpinBox* fp = make_spin(0, cs ? 9999 : 250);
++    QSpinBox* tp = make_spin(0, cs ? 9999 : 250);
++    QSpinBox* freedom = cs ? make_spin(0, 9999) : nullptr;
++    grid->addWidget(new QLabel(cs ? tr("PF actuels") : tr("PF : bonus d'entraînement"), &dlg), row, 0);
++    grid->addWidget(fp, row++, 1);
++    grid->addWidget(new QLabel(cs ? tr("PT actuels") : tr("PT : bonus d'entraînement"), &dlg), row, 0);
++    grid->addWidget(tp, row++, 1);
++    if (cs) {
++        grid->addWidget(new QLabel(tr("Liberté (points à répartir)"), &dlg), row, 0);
++        grid->addWidget(freedom, row++, 1);
++    }
++    const QStringList stat_names =
++        cs ? QStringList{tr("Tir"), tr("Dribble"), tr("Technique"), tr("Défense"), tr("Vitesse"),
++                         tr("Endurance"), tr("Arrêt"), tr("Chance")}
++           : QStringList{tr("Tir"), tr("Physique"), tr("Contrôle"), tr("Défense"), tr("Vitesse"),
++                         tr("Endurance"), tr("Courage")};
++    auto* head = new QLabel(cs ? tr("Points d'entraînement ajoutés à chaque stat :")
++                               : tr("Stat de base (niv. 99)  +  entraînement  =  total"),
++                            &dlg);
++    head->setStyleSheet(QStringLiteral("color:#2ec4ff; font-weight:700;"));
++    grid->addWidget(head, row++, 0, 1, 3);
++    std::vector<QSpinBox*> stats;
++    std::vector<QLabel*> totals;
++    for (int i = 0; i < stat_names.size(); ++i) {
++        grid->addWidget(new QLabel(stat_names[i], &dlg), row, 0);
++        QSpinBox* s = cs ? make_spin(-999, 999) : make_spin(-128, 127);
++        grid->addWidget(s, row, 1);
++        auto* t = new QLabel(&dlg);
++        grid->addWidget(t, row++, 2);
++        stats.push_back(s);
++        totals.push_back(t);
++    }
++    auto* freedom_label = new QLabel(&dlg);
++    grid->addWidget(freedom_label, row++, 0, 1, 3);
++    auto* player_buttons = new QHBoxLayout;
++    auto* max_one = new QPushButton(tr("Ce joueur au max"), &dlg);
++    auto* max_all = new QPushButton(tr("TOUS les joueurs au max"), &dlg);
++    player_buttons->addWidget(max_one);
++    player_buttons->addWidget(max_all);
++    player_buttons->addStretch(1);
++    right->addLayout(player_buttons);
++    right->addStretch(1);
++
++    auto* bottom = new QHBoxLayout;
++    auto* items = new QPushButton(tr("Donner tous les objets (x99)"), &dlg);
++    auto* money = new QPushButton(tr("Prestige et amitié au max"), &dlg);
++    auto* status = new QLabel(&dlg);
++    auto* save = new QPushButton(tr("ENREGISTRER"), &dlg);
++    save->setObjectName(QStringLiteral("main"));
++    auto* close = new QPushButton(tr("Fermer"), &dlg);
++    bottom->addWidget(items);
++    bottom->addWidget(money);
++    bottom->addWidget(status, 1);
++    bottom->addWidget(save);
++    bottom->addWidget(close);
++    root->addLayout(bottom);
++
++    int current = -1;
++    bool loading = false;
++    bool dirty = false;
++
++    auto exp_for = [&](u32 id, int lvl) -> u32 {
++        const auto it = ie3_base.find(id);
++        const int type = it != ie3_base.end() ? it->second.exptype : 0;
++        if (type < 0 || type >= static_cast<int>(ie3_exp.size())) {
++            return 0;
++        }
++        return ie3_exp[type][std::clamp(lvl, 1, 99) - 1];
++    };
++    auto refresh_totals = [&] {
++        if (current < 0) {
++            return;
++        }
++        const EditorPlayer& p = players[current];
++        int used = 0;
++        for (QSpinBox* s : stats) {
++            used += s->value();
++        }
++        if (cs) {
++            for (QLabel* t : totals) {
++                t->clear();
++            }
++            freedom_label->setText(tr("Points répartis : %1 / liberté %2%3")
++                                       .arg(used)
++                                       .arg(freedom->value())
++                                       .arg(used > freedom->value()
++                                                ? tr("  (au-dessus de la liberté : bonus « triche »)")
++                                                : QString()));
++        } else {
++            const auto it = ie3_base.find(p.id);
++            int free_total = 0;
++            for (int i = 0; i < 7; ++i) {
++                const int base = it != ie3_base.end() ? it->second.stat[i] : 0;
++                totals[i]->setText(tr("%1  →  %2").arg(base).arg(base + stats[i]->value()));
++            }
++            if (it != ie3_base.end()) {
++                free_total = it->second.maxtotal;
++                for (int i = 0; i < 7; ++i) {
++                    free_total -= it->second.stat[i];
++                }
++            }
++            freedom_label->setText(tr("Entraînement réparti : %1 / liberté normale du joueur %2%3")
++                                       .arg(used)
++                                       .arg(free_total)
++                                       .arg(used > free_total ? tr("  (bonus « triche »)") : QString()));
++        }
++    };
++    auto load_player = [&](int i) {
++        current = i;
++        if (i < 0) {
++            return;
++        }
++        loading = true;
++        const EditorPlayer& p = players[i];
++        player_title->setText(p.name);
++        if (cs) {
++            level->setValue(d[p.offset + 0x12]);
++            fp->setValue(static_cast<s16>(Rd16(d, p.offset + 0x0C)));
++            tp->setValue(static_cast<s16>(Rd16(d, p.offset + 0x0E)));
++            freedom->setValue(static_cast<s16>(Rd16(d, p.offset + 0x10)));
++            for (int k = 0; k < 8; ++k) {
++                stats[k]->setValue(static_cast<s16>(Rd16(d, p.offset + 0x2C + 2 * k)));
++            }
++        } else {
++            level->setValue(std::max<int>(1, d[p.offset + 0x4A]));
++            fp->setValue(Rd16(d, p.offset + 0x18));
++            tp->setValue(Rd16(d, p.offset + 0x1A));
++            for (int k = 0; k < 7; ++k) {
++                stats[k]->setValue(static_cast<s8>(d[p.offset + 0x4F + IE3_TRAINED_POS[k]]));
++            }
++        }
++        loading = false;
++        refresh_totals();
++    };
++    auto store_player = [&](int i) {
++        if (i < 0) {
++            return;
++        }
++        const EditorPlayer& p = players[i];
++        if (cs) {
++            d[p.offset + 0x12] = static_cast<u8>(level->value());
++            Wr16(d, p.offset + 0x0C, static_cast<u16>(fp->value()));
++            Wr16(d, p.offset + 0x0E, static_cast<u16>(tp->value()));
++            Wr16(d, p.offset + 0x10, static_cast<u16>(freedom->value()));
++            for (int k = 0; k < 8; ++k) {
++                Wr16(d, p.offset + 0x2C + 2 * k, static_cast<u16>(stats[k]->value()));
++            }
++        } else {
++            d[p.offset + 0x4A] = static_cast<u8>(level->value());
++            if (const u32 exp = exp_for(p.id, level->value()); exp != 0) {
++                Wr32(d, p.offset, exp);
++            }
++            Wr16(d, p.offset + 0x18, static_cast<u16>(fp->value()));
++            Wr16(d, p.offset + 0x1A, static_cast<u16>(tp->value()));
++            for (int k = 0; k < 7; ++k) {
++                d[p.offset + 0x4F + IE3_TRAINED_POS[k]] = static_cast<u8>(static_cast<s8>(stats[k]->value()));
++            }
++            // Current PF/PT: full (base at level 99 + training)
++            if (const auto it = ie3_base.find(p.id); it != ie3_base.end()) {
++                Wr16(d, p.offset + 0x34, static_cast<u16>(it->second.fp + fp->value()));
++                Wr16(d, p.offset + 0x36, static_cast<u16>(it->second.tp + tp->value()));
++            }
++        }
++        dirty = true;
++    };
++    auto max_player = [&](std::size_t i) {
++        const EditorPlayer& p = players[i];
++        if (cs) {
++            d[p.offset + 0x12] = 99;
++            int sum = 0;
++            for (int k = 0; k < 8; ++k) {
++                Wr16(d, p.offset + 0x2C + 2 * k, 99);
++                sum += 99;
++            }
++            Wr16(d, p.offset + 0x10, static_cast<u16>(std::max<int>(sum, static_cast<s16>(Rd16(d, p.offset + 0x10)))));
++        } else {
++            d[p.offset + 0x4A] = 99;
++            if (const u32 exp = exp_for(p.id, 99); exp != 0) {
++                Wr32(d, p.offset, exp);
++            }
++            Wr16(d, p.offset + 0x18, 50);
++            Wr16(d, p.offset + 0x1A, 50);
++            for (int k = 0; k < 7; ++k) {
++                d[p.offset + 0x4F + k] = 99;
++            }
++            if (const auto it = ie3_base.find(p.id); it != ie3_base.end()) {
++                Wr16(d, p.offset + 0x34, static_cast<u16>(it->second.fp + 50));
++                Wr16(d, p.offset + 0x36, static_cast<u16>(it->second.tp + 50));
++            }
++        }
++        dirty = true;
++    };
++
++    auto fill_list = [&] {
++        const QString f = search->text().trimmed();
++        list->clear();
++        for (std::size_t i = 0; i < players.size(); ++i) {
++            if (!f.isEmpty() && !players[i].name.contains(f, Qt::CaseInsensitive)) {
++                continue;
++            }
++            const int lvl = cs ? d[players[i].offset + 0x12] : d[players[i].offset + 0x4A];
++            auto* it = new QListWidgetItem(tr("%1   ·   niv. %2").arg(players[i].name).arg(lvl), list);
++            it->setData(Qt::UserRole, static_cast<int>(i));
++        }
++    };
++    fill_list();
++    connect(search, &QLineEdit::textChanged, &dlg, [&] { fill_list(); });
++    connect(list, &QListWidget::currentItemChanged, &dlg, [&](QListWidgetItem* it) {
++        if (it) {
++            load_player(it->data(Qt::UserRole).toInt());
++        }
++    });
++    auto on_change = [&] {
++        if (!loading && current >= 0) {
++            store_player(current);
++            refresh_totals();
++            status->setText(tr("Modifié (pense à enregistrer)"));
++        }
++    };
++    for (QSpinBox* s : stats) {
++        connect(s, qOverload<int>(&QSpinBox::valueChanged), &dlg, on_change);
++    }
++    for (QSpinBox* s : {level, fp, tp}) {
++        connect(s, qOverload<int>(&QSpinBox::valueChanged), &dlg, on_change);
++    }
++    if (freedom) {
++        connect(freedom, qOverload<int>(&QSpinBox::valueChanged), &dlg, on_change);
++    }
++    connect(max_one, &QPushButton::clicked, &dlg, [&] {
++        if (current >= 0) {
++            max_player(static_cast<std::size_t>(current));
++            load_player(current);
++            status->setText(tr("%1 est au max (pense à enregistrer)").arg(players[current].name));
++        }
++    });
++    connect(max_all, &QPushButton::clicked, &dlg, [&] {
++        for (std::size_t i = 0; i < players.size(); ++i) {
++            max_player(i);
++        }
++        load_player(current);
++        fill_list();
++        status->setText(tr("Tous les joueurs sont au max (pense à enregistrer)"));
++    });
++    connect(items, &QPushButton::clicked, &dlg, [&] {
++        int added = 0;
++        if (cs) {
++            added = CsGiveAllItems(d, app + QStringLiteral("objets_cs.tsv"));
++        } else {
++            QFile f(app + QStringLiteral("objets_ie3.tsv"));
++            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
++                while (!f.atEnd()) {
++                    const QString line = QString::fromUtf8(f.readLine());
++                    if (line.startsWith(QLatin1Char('#'))) {
++                        continue;
++                    }
++                    const std::size_t off = line.section(QLatin1Char('\t'), 0, 0).toUInt();
++                    if (off >= 0xC8 && off <= 0x4B7) {
++                        d[off] = 99;
++                        ++added;
++                    }
++                }
++            }
++        }
++        dirty = true;
++        status->setText(added >= 0 ? tr("Objets donnés (%1) : pense à enregistrer").arg(added)
++                                   : tr("Liste des objets introuvable."));
++    });
++    connect(money, &QPushButton::clicked, &dlg, [&] {
++        if (cs) {
++            Wr32(d, 0x1C0B0, 9999999); // prestige
++            Wr32(d, 0x1C0B4, 9999999); // friendship
++        } else {
++            Wr32(d, 0x4E8, 999999);
++            Wr32(d, 0x4EC, 999999);
++        }
++        dirty = true;
++        status->setText(tr("Fait : pense à enregistrer"));
++    });
++    connect(save, &QPushButton::clicked, &dlg, [&] {
++        std::vector<u8> out = d;
++        if (cs) {
++            out = CsEncrypt(out);
++        } else {
++            FixVersusChecksums(out);
++        }
++        if (WriteFileBytes(save_path, out)) {
++            dirty = false;
++            fill_list();
++            status->setText(tr("Enregistré ✓ (tu peux lancer un 1v1)"));
++            LOG_INFO(Network, "Versus editor: saved {}", g.key);
++        } else {
++            status->setText(tr("Impossible d'écrire la sauvegarde."));
++        }
++    });
++    connect(close, &QPushButton::clicked, &dlg, &QDialog::reject);
++    if (list->count() > 0) {
++        list->setCurrentRow(0);
++    }
++    if (qEnvironmentVariable("IECOOP_TEST_EDITOR") == QStringLiteral("max")) {
++        // Development: max everything, give the items, save, keep the window for a screenshot
++        QTimer::singleShot(800, &dlg, [&] {
++            max_all->click();
++            items->click();
++            money->click();
++            save->click();
++            list->setCurrentRow(0);
++        });
++    }
++    dlg.exec();
++    if (dirty) {
++        const auto answer = QMessageBox::question(
++            parent ? parent : window, tr("Éditeur 1v1"),
++            tr("Tu as des modifications non enregistrées. Les enregistrer ?"));
++        if (answer == QMessageBox::Yes) {
++            std::vector<u8> out = d;
++            if (cs) {
++                out = CsEncrypt(out);
++            } else {
++                FixVersusChecksums(out);
++            }
++            WriteFileBytes(save_path, out);
++        }
 +    }
 +}
 +
@@ -6673,7 +7255,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +};diff -uN a/src/citra_qt/coop/launcher.cpp b/src/citra_qt/coop/launcher.cpp
 --- a/src/citra_qt/coop/launcher.cpp
 +++ b/src/citra_qt/coop/launcher.cpp
-@@ -0,0 +1,1185 @@
+@@ -0,0 +1,1191 @@
 +// IE Coop: start screen and in-game overlay.
 +#include <cstring>
 +#include <QApplication>
@@ -6875,7 +7457,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +CoopTile::CoopTile(const QString& t, const QString& s, const QColor& c, QWidget* parent)
 +    : QAbstractButton(parent), title(t), subtitle(s), color(c) {
 +    setCursor(Qt::PointingHandCursor);
-+    setMinimumSize(240, 84);
++    setMinimumSize(240, 70);
 +}
 +
 +void CoopTile::enterEvent(QEnterEvent*) {
@@ -6900,11 +7482,11 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    p.fillRect(QRectF(r.left(), r.top() + 14, 5, r.height() - 14), color);
 +    p.setPen(Qt::white);
 +    p.setFont(HeavyFont(18));
-+    p.drawText(QRectF(r.left() + 20, r.top() + 12, r.width() - 30, 30), Qt::AlignLeft | Qt::AlignVCenter,
++    p.drawText(QRectF(r.left() + 20, r.top() + 8, r.width() - 30, 28), Qt::AlignLeft | Qt::AlignVCenter,
 +               title);
 +    p.setPen(hover ? QColor(230, 238, 255) : TEXT_DIM);
 +    p.setFont(PlainFont(12, QFont::DemiBold));
-+    p.drawText(QRectF(r.left() + 21, r.top() + 44, r.width() - 30, 26), Qt::AlignLeft | Qt::AlignVCenter,
++    p.drawText(QRectF(r.left() + 21, r.top() + 36, r.width() - 30, 24), Qt::AlignLeft | Qt::AlignVCenter,
 +               subtitle);
 +    QPen pen(hover ? color : QColor(80, 100, 150, 150));
 +    pen.setWidthF(hover ? 2 : 1);
@@ -7028,9 +7610,11 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    const QString test_page = qEnvironmentVariable("IECOOP_TEST_PAGE");
 +    if (!test_page.isEmpty()) {
 +        QTimer::singleShot(300, this, [this, test_page] {
-+            OpenGame(0);
++            OpenGame(qEnvironmentVariableIntValue("IECOOP_TEST_GAME"));
 +            if (test_page == QStringLiteral("code")) {
 +                AskCode(false);
++            } else if (test_page == QStringLiteral("editor")) {
++                QTimer::singleShot(500, this, [this] { coop->OpenVersusEditor(this); });
 +            } else if (test_page == QStringLiteral("friend")) {
 +                QTimer::singleShot(9000, this, [this] {
 +                    for (const auto& f : coop->Friends()) {
@@ -7123,7 +7707,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    left->addLayout(name_row);
 +    left->addSpacing(6);
 +    auto* grid = new QGridLayout;
-+    grid->setSpacing(14);
++    grid->setSpacing(10);
 +    auto* solo = new CoopTile(tr("JOUER SEUL"), tr("Ta partie, sans connexion"), ACCENT_B, page);
 +    auto* host = new CoopTile(tr("COOP · HÉBERGER"), tr("Tu reçois un code à donner"), ACCENT_A, page);
 +    auto* join = new CoopTile(tr("COOP · REJOINDRE"), tr("Tape le code de ton ami"), ACCENT_A, page);
@@ -7133,12 +7717,16 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +                                 QColor(255, 77, 109), page);
 +    auto* picks = new CoopTile(tr("MES JOUEURS 1v1"), tr("Choisis ton effectif"),
 +                               QColor(143, 123, 255), page);
++    auto* editor = new CoopTile(tr("STATS & OBJETS 1v1"), tr("Niveaux, stats, tous les objets"),
++                                QColor(60, 220, 120), page);
++    connect(editor, &QAbstractButton::clicked, this, [this] { coop->OpenVersusEditor(this); });
 +    grid->addWidget(solo, 0, 0);
 +    grid->addWidget(picks, 0, 1);
 +    grid->addWidget(host, 1, 0);
 +    grid->addWidget(join, 1, 1);
 +    grid->addWidget(vs_host, 2, 0);
 +    grid->addWidget(vs_join, 2, 1);
++    grid->addWidget(editor, 3, 0, 1, 2);
 +    left->addLayout(grid);
 +    left->addSpacing(10);
 +    left->addWidget(MakeLabel(tr("AMIS"), PlainFont(12, QFont::Bold), ACCENT_A, page));
