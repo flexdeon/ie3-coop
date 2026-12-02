@@ -278,7 +278,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
      const u32 random_number = rng.GenerateWord32(0, 0xFFFF);diff -uN a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
 --- a/src/citra_qt/CMakeLists.txt
 +++ b/src/citra_qt/CMakeLists.txt
-@@ -146,6 +146,10 @@
+@@ -146,6 +146,12 @@
      movie/movie_record_dialog.cpp
      movie/movie_record_dialog.h
      movie/movie_record_dialog.ui
@@ -286,10 +286,12 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    coop/coop.h
 +    coop/launcher.cpp
 +    coop/launcher.h
++    coop/updater.cpp
++    coop/updater.h
      multiplayer/chat_room.cpp
      multiplayer/chat_room.h
      multiplayer/chat_room.ui
-@@ -303,7 +307,7 @@
+@@ -303,7 +309,7 @@
  
  target_link_libraries(citra_qt PRIVATE audio_core citra_common citra_core input_common network video_core)
  target_link_libraries(citra_qt PUBLIC Boost::boost Qt6::Widgets)
@@ -308,15 +310,22 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
  #include "citra_qt/configuration/config.h"
  #include "citra_qt/configuration/configure_dialog.h"
  #include "citra_qt/configuration/configure_per_game.h"
-@@ -281,6 +282,7 @@
+@@ -281,8 +282,14 @@
  
      QStringList args = QApplication::arguments();
      QString game_path;
++    QString coop_link; // iecoop://join/CODE (invitation link)
 +    CoopController::AutoOptions coop_auto;
      std::optional<bool> fullscreen_override;
      for (int i = 1; i < args.size(); ++i) {
++        if (args[i].startsWith(QStringLiteral("iecoop:"), Qt::CaseInsensitive)) {
++            coop_link = args[i];
++            continue;
++        }
          // Preserves drag/drop functionality
-@@ -400,6 +402,70 @@
+         if (args.size() == 2 && !args[1].startsWith(QChar::fromLatin1('-'))) {
+             game_path = args[1];
+@@ -400,6 +407,70 @@
              continue;
          }
  
@@ -387,7 +396,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
          // Launch game at path
          if (i == args.size() - 1 && !args[i].startsWith(QChar::fromLatin1('-'))) {
              game_path = args[i];
-@@ -468,6 +534,17 @@
+@@ -468,6 +539,17 @@
      ConnectMenuEvents();
      ConnectWidgetEvents();
  
@@ -405,7 +414,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
      LOG_INFO(Frontend, "Azahar Version: {} | {}-{}", Common::g_build_fullname, Common::g_scm_branch,
               Common::g_scm_desc);
      std::string build_variant = Common::g_build_variant;
-@@ -555,8 +632,13 @@
+@@ -555,8 +637,17 @@
      physical_devices = GetVulkanPhysicalDevices();
  #endif
  
@@ -416,11 +425,15 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
          BootGame(game_path);
 +    } else {
 +        // IE Coop: start screen to choose the game
-+        QTimer::singleShot(0, this, [this] { coop->ShowLauncher(); });
++        if (!coop_link.isEmpty()) {
++            QTimer::singleShot(0, this, [this, coop_link] { coop->HandleLink(coop_link); });
++        } else {
++            QTimer::singleShot(0, this, [this] { coop->ShowLauncher(); });
++        }
      }
  }
  
-@@ -1652,9 +1734,13 @@
+@@ -1652,9 +1743,13 @@
      game_list->SaveInterfaceLayout();
      config->Save();
  
@@ -434,7 +447,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
          return;
      }
  
-@@ -1743,6 +1829,11 @@
+@@ -1743,6 +1838,11 @@
          return;
      }
  
@@ -446,7 +459,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
      if (ui->action_Fullscreen->isChecked()) {
          HideFullscreen();
      }
-@@ -3100,6 +3191,14 @@
+@@ -3100,6 +3200,14 @@
          return;
      }
  
@@ -461,7 +474,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
      QAction* action = qobject_cast<QAction*>(sender());
      ASSERT(action);
  
-@@ -3117,6 +3216,11 @@
+@@ -3117,6 +3225,11 @@
  }
  
  void GMainWindow::OnConfigure() {
@@ -472,7 +485,22 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    }
      game_list->SetDirectoryWatcherEnabled(false);
      Settings::SetConfiguringGlobal(true);
-     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,diff -uN a/src/citra_qt/citra_qt.h b/src/citra_qt/citra_qt.h
+     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,
+@@ -4851,6 +4964,14 @@
+ 
+     QApplication app(argc, argv);
+ 
++    // IE Coop: an invitation link opened while the app already runs goes to that copy
++    for (const QString& a : QApplication::arguments()) {
++        if (a.startsWith(QStringLiteral("iecoop:"), Qt::CaseInsensitive) &&
++            qEnvironmentVariableIsEmpty("IECOOP_NO_FORWARD") && CoopController::ForwardLink(a)) {
++            return 0;
++        }
++    }
++
+     // Required when using .qrc resources from within a static library.
+     // See https://doc.qt.io/qt-5/resources.html#using-resources-in-a-library
+     Q_INIT_RESOURCE(compatibility_list);diff -uN a/src/citra_qt/citra_qt.h b/src/citra_qt/citra_qt.h
 --- a/src/citra_qt/citra_qt.h
 +++ b/src/citra_qt/citra_qt.h
 @@ -32,6 +32,7 @@
@@ -2712,7 +2740,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 --- a/src/citra_qt/coop/coop.h
 +++ b/src/citra_qt/coop/coop.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,240 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#pragma once
@@ -2722,6 +2750,10 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +#include <QObject>
 +#include <QString>
 +#include <QTimer>
++#include <QIcon>
++#include <QJsonObject>
++#include <map>
++#include <vector>
 +#include "core/netplay.h"
 +
 +class QLabel;
@@ -2733,11 +2765,21 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +class QNetworkAccessManager;
 +class CoopLauncher;
 +class CoopOverlay;
++class CoopUpdater;
++class QLocalServer;
 +class QNetworkReply;
 +
 +namespace Core {
 +class System;
 +}
++
++struct CoopFriend {
++    QString name;
++    QString id;
++    bool hosting = false; // announced a game in the last minutes
++    bool versus = false;
++    int game = 0;
++};
 +
 +class CoopController : public QObject {
 +    Q_OBJECT
@@ -2836,6 +2878,15 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    CoopOverlay* overlay = nullptr;
 +    bool launcher_mode = false;
 +    std::string versus_name;
++    CoopUpdater* updater = nullptr;
++    QLocalServer* link_server = nullptr;
++    QJsonObject last_offer;
++    QTimer republish_timer;
++    std::map<QString, CoopFriend> friend_status;
++    QString MyId();
++    void RememberFriend(const QString& name, const QString& id);
++    void RegisterUrlScheme();
++    void RepublishOffer();
 +    bool WriteBoostCheats(bool enabled, QString& error);
 +    bool BoostEnabled() const;
 +    QString AskRom(QWidget* parent);
@@ -2880,6 +2931,26 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    bool IsRunning() const {
 +        return is_running();
 +    }
++
++    // Friends: everyone has a stable personal id; hosting also announces the game under it, so a
++    // friend can join in one click ("Rejoindre Tim") without a new code.
++    using Friend = CoopFriend;
++    std::vector<Friend> Friends() const;
++    void ForgetFriend(const QString& id);
++    void RefreshFriendStatus();
++    /// Joins whatever the code (or a friend's id) leads to: coop or 1v1, right game.
++    bool LaunchJoinAuto(const QString& code, bool friend_id, QString& error);
++    /// Invite text with a clickable link (opens the app with the code filled in).
++    QString InviteText(const QString& code) const;
++    /// iecoop://join/CODE given to a second copy of the app is passed to the running one.
++    static bool ForwardLink(const QString& url);
++    void HandleLink(const QString& url);
++    bool CreateDesktopShortcut(QString& error);
++    void AutoShortcutOnce();
++    static QIcon AppIcon();
++    CoopUpdater* Updater() const {
++        return updater;
++    }
 +    /// 0 = Inazuma Eleven 3, 1 = Inazuma Eleven GO Chrono Stones.
 +    int GameIndex() const;
 +    QString GameName() const;
@@ -2912,7 +2983,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +};diff -uN a/src/citra_qt/coop/coop.cpp b/src/citra_qt/coop/coop.cpp
 --- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,2645 @@
+@@ -0,0 +1,3019 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2974,6 +3045,22 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +#include <QNetworkReply>
 +#include <QNetworkRequest>
 +#include <QUrl>
++#include <QBuffer>
++#include <QDir>
++#include <QLocalServer>
++#include <QLocalSocket>
++#include <QPainter>
++#include <QPainterPath>
++#include <QRegularExpression>
++#include <QStandardPaths>
++#include "citra_qt/coop/updater.h"
++#ifdef _WIN32
++#include <objbase.h>
++#include <shlobj.h>
++#include <shobjidl.h>
++#pragma comment(lib, "ole32.lib")
++#pragma comment(lib, "uuid.lib")
++#endif
 +#include <optional>
 +#include "citra_qt/coop/coop.h"
 +#include "citra_qt/coop/launcher.h"
@@ -3056,6 +3143,28 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "coop.ini"),
 +        QSettings::IniFormat, this);
 +    nam = new QNetworkAccessManager(this);
++    CoopUpdater::CleanupOldFiles();
++    updater = new CoopUpdater(this);
++    window->setWindowIcon(AppIcon());
++    RegisterUrlScheme();
++    link_server = new QLocalServer(this);
++    QLocalServer::removeServer(QStringLiteral("iecoop-launcher"));
++    if (link_server->listen(QStringLiteral("iecoop-launcher"))) {
++        connect(link_server, &QLocalServer::newConnection, this, [this] {
++            while (QLocalSocket* socket = link_server->nextPendingConnection()) {
++                connect(socket, &QLocalSocket::readyRead, this, [this, socket] {
++                    const QString url = QString::fromUtf8(socket->readAll()).trimmed();
++                    socket->deleteLater();
++                    if (!url.isEmpty()) {
++                        HandleLink(url);
++                    }
++                });
++            }
++        });
++    }
++    // While waiting for a friend, keep the game announced under our personal id
++    connect(&republish_timer, &QTimer::timeout, this, [this] { RepublishOffer(); });
++    republish_timer.start(4 * 60 * 1000);
 +    Core::Netplay::Instance().SetAutoDelay(AutoDelay());
 +    if (const QString test_chat = qEnvironmentVariable("IECOOP_TEST_CHAT"); !test_chat.isEmpty()) {
 +        // Development: sends one chat message once connected
@@ -3482,6 +3591,9 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    if (code.isEmpty()) {
 +        code = NewCode();
 +    }
++    offer[QStringLiteral("c")] = code;
++    offer[QStringLiteral("n")] = Nickname();
++    offer[QStringLiteral("id")] = MyId();
 +    const QByteArray sealed = SealMessage(code, offer);
 +    QString error;
 +    const QByteArray resp = HttpSync(SIGNAL_SERVER + CodeTopic(code), &sealed, error);
@@ -3495,6 +3607,16 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    const QString id =
 +        QJsonDocument::fromJson(resp).object().value(QStringLiteral("id")).toString();
 +    StartListening(code, kind, id);
++    // Also under our personal id, for friends ("Rejoindre Tim"), refreshed while we wait
++    last_offer = offer;
++    {
++        const QString fid = QStringLiteral("ID-") + MyId();
++        const QByteArray fsealed = SealMessage(fid, offer);
++        QNetworkRequest freq{QUrl(SIGNAL_SERVER + CodeTopic(fid))};
++        freq.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("ie3-coop"));
++        QNetworkReply* freply = nam->post(freq, fsealed);
++        connect(freply, &QNetworkReply::finished, freply, &QObject::deleteLater);
++    }
 +    if (!pub) {
 +        warning = tr("Ton adresse Internet n'a pas pu être détectée : le code ne marchera "
 +                     "probablement que sur le même réseau.");
@@ -3510,7 +3632,9 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +
 +bool CoopController::ResolveCode(const QString& raw_code, CodeKind kind, QString& ip, u16& port,
 +                                 u16& local_port, QString& error) {
-+    const QString code = NormalizeCode(raw_code);
++    // "ID-XXXXXX" = a friend's personal id: his latest announced game
++    const bool friend_lookup = raw_code.startsWith(QStringLiteral("ID-"));
++    QString code = friend_lookup ? raw_code : NormalizeCode(raw_code);
 +    QString net_error;
 +    const QByteArray data = HttpSync(
 +        SIGNAL_SERVER + CodeTopic(code) + QStringLiteral("/json?poll=1&since=12h"), nullptr,
@@ -3527,6 +3651,10 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +            offer = o;
 +        }
 +    }
++    if (offer && friend_lookup) {
++        // Answer on the game's own code
++        code = offer->value(QStringLiteral("c")).toString();
++    }
 +    if (!offer) {
 +        error = tr("Code %1 introuvable. Vérifie le code : ton ami doit d'abord héberger "
 +                   "(et le code change à chaque fois).")
@@ -3539,15 +3667,20 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +                      : tr("Ce code est celui d'une partie Coop : utilise « Rejoindre une partie ».");
 +        return false;
 +    }
-+    if (kind == CodeKind::Versus) {
++    {
 +        const int g = offer->value(QStringLiteral("g")).toInt(GameIndex());
-+        if (g != GameIndex()) {
++        if (g != GameIndex() && g >= 0 && g < static_cast<int>(std::size(GAMES))) {
 +            SetGame(g);
 +        }
 +    }
++    RememberFriend(offer->value(QStringLiteral("n")).toString(),
++                   offer->value(QStringLiteral("id")).toString());
 +    local_port = Network::P2P::PickFreePort();
 +    const auto me = Network::P2P::StunQuery(local_port);
-+    const QByteArray sealed = SealMessage(code, OwnAddresses("answer", local_port, me));
++    QJsonObject answer = OwnAddresses("answer", local_port, me);
++    answer[QStringLiteral("n")] = Nickname();
++    answer[QStringLiteral("id")] = MyId();
++    const QByteArray sealed = SealMessage(code, answer);
 +    if (HttpSync(SIGNAL_SERVER + CodeTopic(code), &sealed, net_error).isEmpty()) {
 +        error = tr("Serveur de codes injoignable (%1).").arg(net_error);
 +        return false;
@@ -3629,6 +3762,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +
 +void CoopController::StopListening() {
 +    listen_code.clear();
++    last_offer = QJsonObject();
 +    session_code.clear();
 +    if (QNetworkReply* reply = listen_reply) {
 +        listen_reply = nullptr;
@@ -3652,6 +3786,8 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +            continue;
 +        }
 +        handled_answers.insert(id);
++        RememberFriend(o->value(QStringLiteral("n")).toString(),
++                       o->value(QStringLiteral("id")).toString());
 +        const auto targets = MessageAddrs(*o);
 +        LOG_INFO(Network, "P2P: a player answered code {} ({} addresses)",
 +                 listen_code.toStdString(), targets.size());
@@ -3782,7 +3918,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    stop_game();
 +    if (!code.isEmpty()) {
 +        info_text = tr("CODE %1 : en attente de ton ami").arg(code);
-+        QGuiApplication::clipboard()->setText(code);
++        QGuiApplication::clipboard()->setText(InviteText(code));
 +        ShowMessage(tr("Coop IE3"),
 +                    tr("Code de la partie :   %1\n\n(déjà copié : colle-le à ton ami)\n"
 +                       "Ton ami : menu Coop > « Rejoindre une partie » > tape ce code.%2")
@@ -4754,6 +4890,312 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    return QString::fromLatin1(GAMES[GameIndex()].rom_key);
 +}
 +
++void CoopController::RepublishOffer() {
++    if (listen_code.isEmpty() || last_offer.isEmpty() || Core::Netplay::Instance().IsConnected()) {
++        return;
++    }
++    const QString fid = QStringLiteral("ID-") + MyId();
++    QNetworkRequest request{QUrl(SIGNAL_SERVER + CodeTopic(fid))};
++    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("ie3-coop"));
++    QNetworkReply* reply = nam->post(request, SealMessage(fid, last_offer));
++    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
++}
++
++QString CoopController::MyId() {
++    QString id = settings->value(QStringLiteral("my_id")).toString();
++    if (id.size() != 6) {
++        id = NewCode();
++        settings->setValue(QStringLiteral("my_id"), id);
++    }
++    return id;
++}
++
++std::vector<CoopController::Friend> CoopController::Friends() const {
++    std::vector<Friend> list;
++    const QJsonArray arr =
++        QJsonDocument::fromJson(settings->value(QStringLiteral("friends")).toByteArray()).array();
++    for (const auto& v : arr) {
++        const QJsonObject o = v.toObject();
++        Friend f;
++        f.name = o.value(QStringLiteral("n")).toString();
++        f.id = o.value(QStringLiteral("id")).toString();
++        if (const auto it = friend_status.find(f.id); it != friend_status.end()) {
++            f.hosting = it->second.hosting;
++            f.versus = it->second.versus;
++            f.game = it->second.game;
++        }
++        list.push_back(f);
++    }
++    return list;
++}
++
++void CoopController::RememberFriend(const QString& name, const QString& id) {
++    if (id.size() != 6 || id == MyId() || name.trimmed().isEmpty()) {
++        return;
++    }
++    QJsonArray arr =
++        QJsonDocument::fromJson(settings->value(QStringLiteral("friends")).toByteArray()).array();
++    QJsonArray out;
++    QJsonObject me;
++    me[QStringLiteral("n")] = name.trimmed().left(20);
++    me[QStringLiteral("id")] = id;
++    out.append(me); // most recent first
++    for (const auto& v : arr) {
++        if (v.toObject().value(QStringLiteral("id")).toString() != id && out.size() < 8) {
++            out.append(v);
++        }
++    }
++    settings->setValue(QStringLiteral("friends"), QJsonDocument(out).toJson(QJsonDocument::Compact));
++}
++
++void CoopController::ForgetFriend(const QString& id) {
++    QJsonArray arr =
++        QJsonDocument::fromJson(settings->value(QStringLiteral("friends")).toByteArray()).array();
++    QJsonArray out;
++    for (const auto& v : arr) {
++        if (v.toObject().value(QStringLiteral("id")).toString() != id) {
++            out.append(v);
++        }
++    }
++    settings->setValue(QStringLiteral("friends"), QJsonDocument(out).toJson(QJsonDocument::Compact));
++}
++
++void CoopController::RefreshFriendStatus() {
++    for (const Friend& f : Friends()) {
++        const QString fid = QStringLiteral("ID-") + f.id;
++        QNetworkRequest request{
++            QUrl(SIGNAL_SERVER + CodeTopic(fid) + QStringLiteral("/json?poll=1&since=8m"))};
++        request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("ie3-coop"));
++        QNetworkReply* reply = nam->get(request);
++        const QString id = f.id;
++        connect(reply, &QNetworkReply::finished, this, [this, reply, fid, id] {
++            reply->deleteLater();
++            if (reply->error() != QNetworkReply::NoError) {
++                return;
++            }
++            Friend status;
++            for (const auto& [mid, msg] : SignalMessages(reply->readAll())) {
++                if (auto o = OpenMessage(fid, msg);
++                    o && o->value(QStringLiteral("t")).toString() == QStringLiteral("offer")) {
++                    status.hosting = true;
++                    status.versus = o->value(QStringLiteral("k")).toString() == QStringLiteral("vs");
++                    status.game = o->value(QStringLiteral("g")).toInt();
++                }
++            }
++            friend_status[id] = status;
++        });
++    }
++}
++
++bool CoopController::LaunchJoinAuto(const QString& raw, bool friend_id, QString& error) {
++    const QString key = friend_id ? QStringLiteral("ID-") + raw : NormalizeCode(raw);
++    if (!friend_id && raw.contains(QLatin1Char('.'))) {
++        return LaunchJoin(raw, error); // an IP address
++    }
++    QString net_error;
++    const QByteArray data = HttpSync(SIGNAL_SERVER + CodeTopic(key) +
++                                         (friend_id ? QStringLiteral("/json?poll=1&since=10m")
++                                                    : QStringLiteral("/json?poll=1&since=12h")),
++                                     nullptr, net_error);
++    if (data.isEmpty()) {
++        error = tr("Serveur de codes injoignable (%1).").arg(net_error);
++        return false;
++    }
++    std::optional<QJsonObject> offer;
++    for (const auto& [id, msg] : SignalMessages(data)) {
++        if (auto o = OpenMessage(key, msg);
++            o && o->value(QStringLiteral("t")).toString() == QStringLiteral("offer")) {
++            offer = o;
++        }
++    }
++    if (!offer) {
++        error = friend_id ? tr("Ton ami n'héberge pas de partie en ce moment : demande-lui de "
++                               "cliquer sur « Héberger » ou « 1v1 · Créer ».")
++                          : tr("Code %1 introuvable. Vérifie le code (il change à chaque fois que "
++                               "ton ami héberge).")
++                                .arg(key);
++        return false;
++    }
++    const int g = offer->value(QStringLiteral("g")).toInt(GameIndex());
++    if (g >= 0 && g < static_cast<int>(std::size(GAMES)) && g != GameIndex()) {
++        SetGame(g);
++    }
++    const bool versus = offer->value(QStringLiteral("k")).toString() == QStringLiteral("vs");
++    return versus ? LaunchVersusJoin(key, error) : LaunchJoin(key, error);
++}
++
++QString CoopController::InviteText(const QString& code) const {
++    const QString repo = CoopUpdater::Repository();
++    const int slash = repo.indexOf(QLatin1Char('/'));
++    const QString link = QStringLiteral("https://%1.github.io/%2/join.html#%3")
++                             .arg(repo.left(slash).toLower(), repo.mid(slash + 1), code);
++    return tr("Rejoins-moi sur IE Coop ! %1 (ou tape le code %2 dans le launcher)").arg(link, code);
++}
++
++bool CoopController::ForwardLink(const QString& url) {
++    QLocalSocket socket;
++    socket.connectToServer(QStringLiteral("iecoop-launcher"));
++    if (!socket.waitForConnected(500)) {
++        return false;
++    }
++    socket.write(url.toUtf8() + '\n');
++    socket.waitForBytesWritten(1000);
++    socket.disconnectFromServer();
++    return true;
++}
++
++void CoopController::HandleLink(const QString& url) {
++    QString code = url.section(QLatin1Char('/'), -1).section(QLatin1Char('#'), -1);
++    code.remove(QRegularExpression(QStringLiteral("[^A-Za-z0-9]")));
++    if (code.isEmpty()) {
++        return;
++    }
++    if (is_running() || HasSession()) {
++        ShowMessage(tr("Invitation"),
++                    tr("Invitation reçue (code %1). Quitte d'abord ta partie en cours, puis "
++                       "tape ce code dans le launcher.")
++                        .arg(code.toUpper()),
++                    false);
++        return;
++    }
++    if (!launcher) {
++        launcher = new CoopLauncher(this, window);
++    }
++    launcher_mode = true;
++    launcher->Open();
++    launcher->JoinFromLink(code.toUpper());
++}
++
++void CoopController::RegisterUrlScheme() {
++#ifdef _WIN32
++    const QString exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
++    QSettings reg(QStringLiteral("HKEY_CURRENT_USER\\Software\\Classes\\iecoop"),
++                  QSettings::NativeFormat);
++    reg.setValue(QStringLiteral("Default"), QStringLiteral("URL:IE Coop"));
++    reg.setValue(QStringLiteral("URL Protocol"), QString());
++    reg.setValue(QStringLiteral("DefaultIcon/Default"), QString(exe + QStringLiteral(",0")));
++    reg.setValue(QStringLiteral("shell/open/command/Default"),
++                 QStringLiteral("\"%1\" \"%2\"").arg(exe, QStringLiteral("%1")));
++#endif
++}
++
++QIcon CoopController::AppIcon() {
++    static QIcon icon;
++    if (!icon.isNull()) {
++        return icon;
++    }
++    QPixmap pm(256, 256);
++    pm.fill(Qt::transparent);
++    QPainter p(&pm);
++    p.setRenderHint(QPainter::Antialiasing);
++    QLinearGradient bg(0, 0, 256, 256);
++    bg.setColorAt(0, QColor(20, 32, 70));
++    bg.setColorAt(1, QColor(8, 12, 28));
++    QPainterPath frame;
++    frame.addRoundedRect(QRectF(8, 8, 240, 240), 48, 48);
++    p.fillPath(frame, bg);
++    p.setPen(QPen(QColor(46, 196, 255), 8));
++    p.drawPath(frame);
++    // Lightning bolt
++    QPolygonF bolt;
++    bolt << QPointF(150, 22) << QPointF(62, 142) << QPointF(122, 142) << QPointF(96, 234)
++         << QPointF(196, 106) << QPointF(134, 106) << QPointF(168, 22);
++    QLinearGradient bolt_fill(60, 20, 200, 234);
++    bolt_fill.setColorAt(0, QColor(255, 214, 80));
++    bolt_fill.setColorAt(1, QColor(255, 140, 20));
++    p.setBrush(bolt_fill);
++    p.setPen(QPen(Qt::white, 6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
++    p.drawPolygon(bolt);
++    p.end();
++    icon = QIcon(pm);
++    return icon;
++}
++
++void CoopController::AutoShortcutOnce() {
++    if (settings->value(QStringLiteral("shortcut_done"), false).toBool() ||
++        CoopUpdater::CurrentVersion().isEmpty()) {
++        return;
++    }
++    settings->setValue(QStringLiteral("shortcut_done"), true);
++    QString error;
++    if (!CreateDesktopShortcut(error)) {
++        LOG_WARNING(Frontend, "Coop: desktop shortcut: {}", error.toStdString());
++    }
++}
++
++bool CoopController::CreateDesktopShortcut(QString& error) {
++#ifdef _WIN32
++    // Icon file: a PNG inside an .ico container (Windows Vista and later)
++    const QString ico_path = QCoreApplication::applicationDirPath() + QStringLiteral("/iecoop.ico");
++    {
++        QByteArray png;
++        QBuffer buffer(&png);
++        buffer.open(QIODevice::WriteOnly);
++        AppIcon().pixmap(256, 256).toImage().save(&buffer, "PNG");
++        QByteArray ico;
++        auto u16le = [&ico](int v) {
++            ico.append(static_cast<char>(v & 0xFF));
++            ico.append(static_cast<char>((v >> 8) & 0xFF));
++        };
++        auto u32le = [&](int v) {
++            u16le(v & 0xFFFF);
++            u16le((v >> 16) & 0xFFFF);
++        };
++        u16le(0);
++        u16le(1);
++        u16le(1);
++        ico.append('\0');
++        ico.append('\0');
++        ico.append('\0');
++        ico.append('\0');
++        u16le(1);
++        u16le(32);
++        u32le(static_cast<int>(png.size()));
++        u32le(22);
++        ico.append(png);
++        QFile f(ico_path);
++        if (!f.open(QIODevice::WriteOnly) || f.write(ico) != ico.size()) {
++            error = tr("Impossible d'écrire l'icône.");
++            return false;
++        }
++    }
++    const QString desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
++    const QString lnk = QDir(desktop).filePath(QStringLiteral("IE Coop.lnk"));
++    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
++    IShellLinkW* link = nullptr;
++    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
++                                  reinterpret_cast<void**>(&link));
++    if (FAILED(hr) || !link) {
++        error = tr("Création du raccourci impossible.");
++        return false;
++    }
++    const std::wstring exe =
++        QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString();
++    const std::wstring dir =
++        QDir::toNativeSeparators(QCoreApplication::applicationDirPath()).toStdWString();
++    const std::wstring icon = QDir::toNativeSeparators(ico_path).toStdWString();
++    link->SetPath(exe.c_str());
++    link->SetWorkingDirectory(dir.c_str());
++    link->SetIconLocation(icon.c_str(), 0);
++    link->SetDescription(L"IE Coop : Inazuma Eleven à deux");
++    IPersistFile* file = nullptr;
++    hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file));
++    if (SUCCEEDED(hr) && file) {
++        hr = file->Save(QDir::toNativeSeparators(lnk).toStdWString().c_str(), TRUE);
++        file->Release();
++    }
++    link->Release();
++    if (FAILED(hr)) {
++        error = tr("Création du raccourci impossible.");
++        return false;
++    }
++    return true;
++#else
++    error = tr("Uniquement sous Windows.");
++    return false;
++#endif
++}
++
 +void CoopController::ShowLauncher() {
 +    if (is_running()) {
 +        stop_game();
@@ -4843,7 +5285,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    if (!code.isEmpty()) {
 +        session_code = code;
 +        info_text = tr("en attente de ton ami (code %1)").arg(code);
-+        QGuiApplication::clipboard()->setText(code);
++        QGuiApplication::clipboard()->setText(InviteText(code));
 +    } else {
 +        info_text = tr("en attente de ton ami (adresse IP : %1)").arg(LocalAddresses());
 +    }
@@ -4858,21 +5300,23 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    if (is_running()) {
 +        stop_game();
 +    }
-+    const QString rom = AskRom(launcher ? static_cast<QWidget*>(launcher) : window);
-+    if (rom.isEmpty()) {
-+        error = tr("Choisis d'abord la ROM du jeu.");
-+        return false;
-+    }
 +    QString target = raw.trimmed();
 +    u16 port = Core::Netplay::DEFAULT_PORT;
 +    u16 local_port = 0;
-+    if (LooksLikeCode(target) && !target.contains(QLatin1Char('.'))) {
++    if (target.startsWith(QStringLiteral("ID-")) ||
++        (LooksLikeCode(target) && !target.contains(QLatin1Char('.')))) {
++        // Also selects the game of the code
 +        if (!ResolveCode(target, CodeKind::Coop, target, port, local_port, error)) {
 +            return false;
 +        }
 +    } else if (const int colon = target.lastIndexOf(QLatin1Char(':')); colon > 0) {
 +        port = static_cast<u16>(target.mid(colon + 1).toUInt());
 +        target = target.left(colon);
++    }
++    const QString rom = AskRom(launcher ? static_cast<QWidget*>(launcher) : window);
++    if (rom.isEmpty()) {
++        error = tr("Choisis d'abord la ROM du jeu.");
++        return false;
 +    }
 +    return StartJoin(rom, Nickname(), target, port, error, local_port);
 +}
@@ -4892,7 +5336,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        return false;
 +    }
 +    if (!code.isEmpty()) {
-+        QGuiApplication::clipboard()->setText(code);
++        QGuiApplication::clipboard()->setText(InviteText(code));
 +    }
 +    if (!warning.isEmpty()) {
 +        ShowMessage(tr("Match 1v1"), warning, true);
@@ -4909,7 +5353,8 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    QString target = raw.trimmed();
 +    u16 port = VERSUS_PORT;
 +    u16 local_port = 0;
-+    if (LooksLikeCode(target) && !target.contains(QLatin1Char('.'))) {
++    if (target.startsWith(QStringLiteral("ID-")) ||
++        (LooksLikeCode(target) && !target.contains(QLatin1Char('.')))) {
 +        if (!ResolveCode(target, CodeKind::Versus, target, port, local_port, error)) {
 +            return false;
 +        }
@@ -5390,7 +5835,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        return;
 +    }
 +    if (!code.isEmpty()) {
-+        QGuiApplication::clipboard()->setText(code);
++        QGuiApplication::clipboard()->setText(InviteText(code));
 +    }
 +    ShowMessage(tr("Match 1v1"),
 +                (code.isEmpty()
@@ -6064,7 +6509,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +} // namespace Network::P2Pdiff -uN a/src/citra_qt/coop/launcher.h b/src/citra_qt/coop/launcher.h
 --- a/src/citra_qt/coop/launcher.h
 +++ b/src/citra_qt/coop/launcher.h
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,161 @@
 +// IE Coop: start screen (game choice, play alone / coop / 1v1 with a code) and in-game overlay
 +// (friend's name, ping, chat).
 +#pragma once
@@ -6128,6 +6573,8 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    CoopLauncher(CoopController* coop, QMainWindow* main);
 +    /// Shows the start screen (and hides the emulator window).
 +    void Open();
++    /// Invitation link clicked: join with this code.
++    void JoinFromLink(const QString& code);
 +
 +protected:
 +    void paintEvent(QPaintEvent*) override;
@@ -6150,6 +6597,18 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    void Tick();
 +    void Error(const QString& text);
 +    QPixmap GameArt(int game, const QString& rom);
++    void RebuildFriends();
++    void StartUpdate(const QString& version);
++
++    QWidget* friends_box = nullptr;
++    QString friends_signature;
++    int friend_refresh = 0;
++    QWidget* update_panel = nullptr;
++    QLabel* update_title = nullptr;
++    QLabel* update_status = nullptr;
++    class QProgressBar* update_bar = nullptr;
++    QPushButton* update_skip = nullptr;
++    bool update_checked = false;
 +
 +    CoopController* coop;
 +    QMainWindow* main;
@@ -6214,7 +6673,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +};diff -uN a/src/citra_qt/coop/launcher.cpp b/src/citra_qt/coop/launcher.cpp
 --- a/src/citra_qt/coop/launcher.cpp
 +++ b/src/citra_qt/coop/launcher.cpp
-@@ -0,0 +1,974 @@
+@@ -0,0 +1,1185 @@
 +// IE Coop: start screen and in-game overlay.
 +#include <cstring>
 +#include <QApplication>
@@ -6239,6 +6698,10 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +#include <QPainter>
 +#include <QPainterPath>
 +#include <QPushButton>
++#include <QMenu>
++#include <QProcess>
++#include <QProgressBar>
++#include "citra_qt/coop/updater.h"
 +#include <QStackedWidget>
 +#include <QUrl>
 +#include <QVBoxLayout>
@@ -6453,7 +6916,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +CoopLauncher::CoopLauncher(CoopController* coop_, QMainWindow* main_)
 +    : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint), coop(coop_), main(main_) {
 +    setWindowTitle(tr("IE Coop"));
-+    setWindowIcon(main->windowIcon());
++    setWindowIcon(CoopController::AppIcon());
 +    setFixedSize(1120, 660);
 +    setAttribute(Qt::WA_DeleteOnClose, false);
 +
@@ -6493,7 +6956,70 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    if (version_file.open(QIODevice::ReadOnly)) {
 +        version = QString::fromUtf8(version_file.readAll()).trimmed();
 +    }
-+    version_label->setText(tr("IE COOP %1  ·  À JOUR").arg(version.toUpper()));
++    version_label->setText(tr("IE COOP %1").arg(version.toUpper()));
++
++    // Update panel (covers the page while an update installs)
++    update_panel = new QWidget(this);
++    update_panel->setAutoFillBackground(true);
++    QPalette up = update_panel->palette();
++    up.setColor(QPalette::Window, QColor(8, 13, 28, 245));
++    update_panel->setPalette(up);
++    auto* ul = new QVBoxLayout(update_panel);
++    ul->setContentsMargins(120, 80, 120, 80);
++    ul->addStretch(1);
++    update_title = MakeLabel(QString(), HeavyFont(30), Qt::white, update_panel);
++    update_title->setAlignment(Qt::AlignCenter);
++    ul->addWidget(update_title);
++    update_bar = new QProgressBar(update_panel);
++    update_bar->setTextVisible(false);
++    update_bar->setFixedHeight(18);
++    update_bar->setStyleSheet(QStringLiteral(
++        "QProgressBar{background:rgba(255,255,255,0.08);border:1px solid #3a4d80;}"
++        "QProgressBar::chunk{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #ffb020,stop:1 #2ec4ff);}"));
++    ul->addWidget(update_bar);
++    update_status = MakeLabel(QString(), PlainFont(14), QColor(210, 222, 250), update_panel);
++    update_status->setAlignment(Qt::AlignCenter);
++    ul->addWidget(update_status);
++    update_skip = new QPushButton(tr("Continuer sans mettre à jour"), update_panel);
++    update_skip->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
++    update_skip->hide();
++    connect(update_skip, &QPushButton::clicked, update_panel, &QWidget::hide);
++    ul->addWidget(update_skip, 0, Qt::AlignCenter);
++    ul->addStretch(1);
++    update_panel->setGeometry(0, 110, width(), height() - 110);
++    update_panel->hide();
++
++    CoopUpdater* upd = coop->Updater();
++    connect(upd, &CoopUpdater::UpToDate, this, [this, version] {
++        version_label->setText(tr("IE COOP %1  ·  À JOUR").arg(version.toUpper()));
++    });
++    connect(upd, &CoopUpdater::Available, this, [this](const QString& v) { StartUpdate(v); });
++    connect(upd, &CoopUpdater::Progress, this, [this](qint64 done, qint64 total, const QString& text) {
++        update_bar->setRange(0, total > 0 ? 1000 : 0);
++        if (total > 0) {
++            update_bar->setValue(static_cast<int>(done * 1000 / total));
++        }
++        update_status->setText(text);
++    });
++    connect(upd, &CoopUpdater::Failed, this, [this, version](const QString& error) {
++        if (update_panel->isVisible()) {
++            update_status->setText(tr("Échec : %1").arg(error));
++            update_bar->setRange(0, 1);
++            update_bar->setValue(0);
++            update_skip->show();
++        }
++        version_label->setText(tr("IE COOP %1").arg(version.toUpper()));
++    });
++    connect(upd, &CoopUpdater::Installed, this, [this] {
++        update_bar->setRange(0, 1);
++        update_bar->setValue(1);
++        update_status->setText(tr("Mise à jour installée : redémarrage..."));
++        QTimer::singleShot(800, this, [this] {
++            coop->LeaveAll();
++            QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
++            QCoreApplication::quit();
++        });
++    });
 +
 +    connect(&tick, &QTimer::timeout, this, &CoopLauncher::Tick);
 +    tick.start(400);
@@ -6505,6 +7031,16 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +            OpenGame(0);
 +            if (test_page == QStringLiteral("code")) {
 +                AskCode(false);
++            } else if (test_page == QStringLiteral("friend")) {
++                QTimer::singleShot(9000, this, [this] {
++                    for (const auto& f : coop->Friends()) {
++                        if (f.hosting) {
++                            QString error;
++                            coop->LaunchJoinAuto(f.id, true, error);
++                            return;
++                        }
++                    }
++                });
 +            } else if (test_page == QStringLiteral("wait")) {
 +                ShowWaiting(QStringLiteral("K7M2QX"), QString(),
 +                            tr("Ton ami clique sur « COOP · REJOINDRE » et tape ce code."));
@@ -6539,7 +7075,15 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +        b->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
 +        b->setCursor(Qt::PointingHandCursor);
 +    }
++    auto* shortcut = new QPushButton(tr("Raccourci sur le bureau"), page);
++    shortcut->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
++    shortcut->setCursor(Qt::PointingHandCursor);
++    connect(shortcut, &QPushButton::clicked, this, [this, shortcut] {
++        QString error;
++        shortcut->setText(coop->CreateDesktopShortcut(error) ? tr("Raccourci créé ✓") : error);
++    });
 +    bottom->addWidget(help);
++    bottom->addWidget(shortcut);
 +    bottom->addStretch(1);
 +    bottom->addWidget(advanced);
 +    layout->addLayout(bottom);
@@ -6596,6 +7140,14 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    grid->addWidget(vs_host, 2, 0);
 +    grid->addWidget(vs_join, 2, 1);
 +    left->addLayout(grid);
++    left->addSpacing(10);
++    left->addWidget(MakeLabel(tr("AMIS"), PlainFont(12, QFont::Bold), ACCENT_A, page));
++    friends_box = new QWidget(page);
++    friends_box->setMinimumHeight(58);
++    new QHBoxLayout(friends_box);
++    friends_box->layout()->setContentsMargins(0, 0, 0, 0);
++    static_cast<QHBoxLayout*>(friends_box->layout())->setSpacing(10);
++    left->addWidget(friends_box);
 +    left->addStretch(1);
 +    auto* bottom = new QHBoxLayout;
 +    auto* back = new QPushButton(tr("← Changer de jeu"), page);
@@ -6688,8 +7240,9 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    el->setSpacing(12);
 +    code_title = MakeLabel(QString(), HeavyFont(20), ACCENT_A, entry);
 +    el->addWidget(code_title);
-+    el->addWidget(MakeLabel(tr("Tape le code que ton ami a reçu (6 caractères)."), PlainFont(13),
-+                            QColor(210, 222, 250), entry));
++    el->addWidget(MakeLabel(tr("Tape le code que ton ami a reçu (6 caractères). Le bon jeu et le bon "
++                               "mode (coop ou 1v1) sont choisis tout seuls."),
++                            PlainFont(13), QColor(210, 222, 250), entry));
 +    code_input = new QLineEdit(entry);
 +    code_input->setStyleSheet(QString::fromLatin1(EDIT_STYLE) +
 +                              QStringLiteral("QLineEdit{font: 900 34px 'Segoe UI'; padding: 10px;}"));
@@ -6742,6 +7295,15 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +        wait_status->setText(tr("Code copié ! Colle-le à ton ami (Discord, SMS...)."));
 +    });
 +    wl->addWidget(copy);
++    auto* copy_link = new QPushButton(tr("COPIER LE LIEN D'INVITATION (Discord...)"), wait);
++    copy_link->setStyleSheet(QString::fromLatin1(BUTTON_STYLE) +
++                             QStringLiteral("QPushButton{font: italic 800 14px 'Segoe UI'; padding: 10px;}"));
++    copy_link->setCursor(Qt::PointingHandCursor);
++    connect(copy_link, &QPushButton::clicked, this, [this] {
++        QGuiApplication::clipboard()->setText(coop->InviteText(current_code));
++        wait_status->setText(tr("Code copié ! Colle le lien à ton ami : un clic et il te rejoint."));
++    });
++    wl->addWidget(copy_link);
 +    wait_status = MakeLabel(QString(), PlainFont(15, QFont::Bold), QColor(220, 230, 255), wait);
 +    wl->addWidget(wait_status);
 +    wait_hint = MakeLabel(QString(), PlainFont(13), QColor(200, 212, 240), wait);
@@ -6880,14 +7442,15 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    code_error->setText(tr("Connexion..."));
 +    connect_button->setEnabled(false);
 +    QString error;
-+    const bool ok = join_versus ? coop->LaunchVersusJoin(code, error) : coop->LaunchJoin(code, error);
++    const bool ok = coop->LaunchJoinAuto(code, false, error);
 +    connect_button->setEnabled(true);
 +    if (!ok) {
 +        code_error->setText(error);
 +        return;
 +    }
-+    code_error->setText(join_versus ? tr("Connecté ! Le jeu démarre...")
-+                                    : tr("Connexion à ton ami... le jeu démarre dès qu'il répond."));
++    hub_title->setText(coop->GameIndex() == 0 ? tr("INAZUMA ELEVEN 3")
++                                              : tr("INAZUMA ELEVEN GO · CHRONO STONES"));
++    code_error->setText(tr("Connexion à ton ami... le jeu démarre dès qu'il répond."));
 +}
 +
 +void CoopLauncher::HostCoop() {
@@ -6916,7 +7479,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    current_code = code;
 +    wait_code->setText(code.isEmpty() ? QStringLiteral("—") : code);
 +    wait_status->setText(code.isEmpty() ? tr("Pas de code : ton ami doit utiliser ton adresse IP.")
-+                                        : tr("Code copié ! En attente de ton ami"));
++                                        : tr("Invitation copiée (lien + code) ! En attente de ton ami"));
 +    wait_hint->setText(hint);
 +    wait_warning->setText(warning);
 +    ShowSide(2);
@@ -6936,13 +7499,21 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    if (!isVisible()) {
 +        return;
 +    }
++    if (pages->currentIndex() == 1) {
++        if (friend_refresh-- <= 0) {
++            friend_refresh = 50; // ~20 s
++            coop->RefreshFriendStatus();
++        }
++        RebuildFriends();
++    }
 +    if (side->currentIndex() == 2) {
 +        if (!coop->HasSession() && qEnvironmentVariable("IECOOP_TEST_PAGE").isEmpty()) {
 +            ShowSide(0);
 +            return;
 +        }
 +        dots = (dots + 1) % 4;
-+        if (!wait_status->text().startsWith(tr("Code copié ! Colle"))) {
++        if (!wait_status->text().startsWith(tr("Code copié ! Colle")) &&
++            !wait_status->text().startsWith(tr("Invitation copiée"))) {
 +            wait_status->setText(coop->WaitingText() + QString(dots, QLatin1Char('.')));
 +        }
 +    } else if (side->currentIndex() == 3) {
@@ -6964,6 +7535,105 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    show();
 +    raise();
 +    activateWindow();
++    friend_refresh = 0;
++    if (!update_checked && !coop->HasSession()) {
++        update_checked = true;
++        version_label->setText(version_label->text() + tr("  ·  RECHERCHE DE MISE À JOUR..."));
++        coop->Updater()->Check();
++    }
++    coop->AutoShortcutOnce();
++}
++
++void CoopLauncher::StartUpdate(const QString& version) {
++    if (coop->HasSession() || coop->IsRunning()) {
++        version_label->setText(tr("MISE À JOUR %1 DISPONIBLE (relance l'app)").arg(version.toUpper()));
++        return;
++    }
++    update_title->setText(tr("MISE À JOUR %1").arg(version.toUpper()));
++    update_status->setText(tr("Préparation..."));
++    update_bar->setRange(0, 0);
++    update_skip->hide();
++    update_panel->setGeometry(0, 110, width(), height() - 110);
++    update_panel->show();
++    update_panel->raise();
++    coop->Updater()->Install();
++}
++
++void CoopLauncher::RebuildFriends() {
++    const auto friends = coop->Friends();
++    QString sig;
++    for (const auto& f : friends) {
++        sig += f.id + f.name + (f.hosting ? QStringLiteral("1") : QStringLiteral("0")) +
++               (f.versus ? QStringLiteral("v") : QStringLiteral("c"));
++    }
++    if (sig == friends_signature) {
++        return;
++    }
++    friends_signature = sig;
++    QLayout* layout = friends_box->layout();
++    while (QLayoutItem* item = layout->takeAt(0)) {
++        delete item->widget();
++        delete item;
++    }
++    if (friends.empty()) {
++        layout->addWidget(MakeLabel(tr("Tes amis apparaissent ici après une première partie : "
++                                       "ensuite, un clic pour les rejoindre quand ils hébergent."),
++                                    PlainFont(12), TEXT_DIM, friends_box));
++        return;
++    }
++    int shown = 0;
++    for (const auto& f : friends) {
++        if (shown++ >= 4) {
++            break;
++        }
++        const QString state = f.hosting ? (f.versus ? tr("● héberge un 1v1") : tr("● héberge une coop"))
++                                        : tr("pas en ligne");
++        auto* b = new QPushButton(QStringLiteral("%1\n%2").arg(f.name, state), friends_box);
++        b->setCursor(Qt::PointingHandCursor);
++        b->setMinimumWidth(110);
++        b->setToolTip(f.hosting ? tr("Rejoindre %1").arg(f.name)
++                                : tr("%1 n'héberge pas en ce moment. Clic droit : oublier.").arg(f.name));
++        b->setStyleSheet(QString::fromLatin1(BUTTON_STYLE) +
++                         (f.hosting ? QStringLiteral("QPushButton{color:#0a1020;background:#3cdc78;"
++                                                     "border-color:#3cdc78;font: 800 12px 'Segoe UI';}"
++                                                     "QPushButton:hover{background:#6af09a;}")
++                                    : QStringLiteral("QPushButton{color:#8fa3cc;}")));
++        b->setContextMenuPolicy(Qt::CustomContextMenu);
++        const QString id = f.id;
++        const QString name = f.name;
++        const bool hosting = f.hosting;
++        connect(b, &QPushButton::customContextMenuRequested, this, [this, id, name] {
++            QMenu menu;
++            QAction* forget = menu.addAction(tr("Oublier %1").arg(name));
++            if (menu.exec(QCursor::pos()) == forget) {
++                coop->ForgetFriend(id);
++                friends_signature.clear();
++            }
++        });
++        connect(b, &QPushButton::clicked, this, [this, id, name, hosting] {
++            if (!hosting) {
++                Error(tr("%1 n'héberge pas de partie en ce moment : demande-lui de cliquer sur "
++                         "« COOP · HÉBERGER » ou « 1v1 · CRÉER », puis reclique ici.")
++                          .arg(name));
++                return;
++            }
++            coop->SetNickname(nick->text());
++            QString error;
++            if (!coop->LaunchJoinAuto(id, true, error)) {
++                Error(error);
++            }
++        });
++        layout->addWidget(b);
++    }
++    static_cast<QHBoxLayout*>(layout)->addStretch(1);
++}
++
++void CoopLauncher::JoinFromLink(const QString& code) {
++    OpenGame(coop->GameIndex());
++    AskCode(false);
++    code_title->setText(tr("INVITATION DE TON AMI"));
++    code_input->setText(code);
++    QTimer::singleShot(400, this, &CoopLauncher::Connect);
 +}
 +
 +void CoopLauncher::paintEvent(QPaintEvent*) {
@@ -7188,4 +7858,254 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +        p.drawText(QRectF(20 + ww, y, tw - ww, 24), Qt::AlignVCenter, text);
 +    }
 +    p.setOpacity(1.0);
++}
+diff -uN a/src/citra_qt/coop/updater.h b/src/citra_qt/coop/updater.h
+--- a/src/citra_qt/coop/updater.h
++++ b/src/citra_qt/coop/updater.h
+@@ -0,0 +1,44 @@
++// IE Coop: updates from GitHub Releases inside the app (download with progress, install, restart).
++#pragma once
++
++#include <QObject>
++#include <QString>
++
++class QNetworkAccessManager;
++class QNetworkReply;
++
++class CoopUpdater : public QObject {
++    Q_OBJECT
++public:
++    explicit CoopUpdater(QObject* parent);
++    /// Version of this copy (version.txt next to the exe), empty for development builds.
++    static QString CurrentVersion();
++    /// "owner/repo" from update.cfg.
++    static QString Repository();
++    /// Removes the *.old files left by the previous update.
++    static void CleanupOldFiles();
++    void Check();
++    void Install();
++    bool IsBusy() const {
++        return busy;
++    }
++    QString LatestVersion() const {
++        return latest;
++    }
++
++signals:
++    void UpToDate();
++    void Available(const QString& version);
++    void Progress(qint64 done, qint64 total, const QString& text);
++    void Failed(const QString& error);
++    void Installed();
++
++private:
++    void Extract(const QString& zip);
++    bool CopyTree(const QString& from, QString& error);
++
++    QNetworkAccessManager* nam;
++    QString latest;
++    QString asset_url;
++    bool busy = false;
++};diff -uN a/src/citra_qt/coop/updater.cpp b/src/citra_qt/coop/updater.cpp
+--- a/src/citra_qt/coop/updater.cpp
++++ b/src/citra_qt/coop/updater.cpp
+@@ -0,0 +1,199 @@
++// IE Coop: updates from GitHub Releases inside the app.
++#include <QCoreApplication>
++#include <QDir>
++#include <QDirIterator>
++#include <QFile>
++#include <QFileInfo>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QNetworkAccessManager>
++#include <QNetworkReply>
++#include <QNetworkRequest>
++#include <QProcess>
++#include <QUrl>
++#include "citra_qt/coop/updater.h"
++#include "common/logging/log.h"
++
++namespace {
++QString AppDir() {
++    return QCoreApplication::applicationDirPath();
++}
++
++int VersionNumber(const QString& tag) {
++    QString t = tag.trimmed();
++    if (t.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
++        t.remove(0, 1);
++    }
++    bool ok = false;
++    const int n = t.toInt(&ok);
++    return ok ? n : -1;
++}
++} // namespace
++
++CoopUpdater::CoopUpdater(QObject* parent) : QObject(parent), nam(new QNetworkAccessManager(this)) {}
++
++QString CoopUpdater::CurrentVersion() {
++    QFile f(AppDir() + QStringLiteral("/version.txt"));
++    if (!f.open(QIODevice::ReadOnly)) {
++        return {};
++    }
++    return QString::fromUtf8(f.readAll()).trimmed();
++}
++
++QString CoopUpdater::Repository() {
++    QFile f(AppDir() + QStringLiteral("/update.cfg"));
++    if (!f.open(QIODevice::ReadOnly)) {
++        return QStringLiteral("flexdeon/ie3-coop");
++    }
++    const QString repo = QString::fromUtf8(f.readAll()).trimmed();
++    return repo.isEmpty() ? QStringLiteral("flexdeon/ie3-coop") : repo;
++}
++
++void CoopUpdater::CleanupOldFiles() {
++    QDirIterator it(AppDir(), {QStringLiteral("*.old")}, QDir::Files, QDirIterator::Subdirectories);
++    while (it.hasNext()) {
++        const QString path = it.next();
++        if (!path.contains(QStringLiteral("/user/"))) {
++            QFile::remove(path);
++        }
++    }
++    QDir(AppDir() + QStringLiteral("/update_tmp")).removeRecursively();
++}
++
++void CoopUpdater::Check() {
++    if (busy || CurrentVersion().isEmpty()) {
++        return;
++    }
++    QNetworkRequest request{QUrl(QStringLiteral("https://api.github.com/repos/%1/releases/latest")
++                                     .arg(Repository()))};
++    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("ie-coop-updater"));
++    request.setRawHeader("Accept", "application/vnd.github+json");
++    QNetworkReply* reply = nam->get(request);
++    connect(reply, &QNetworkReply::finished, this, [this, reply] {
++        reply->deleteLater();
++        if (reply->error() != QNetworkReply::NoError) {
++            LOG_WARNING(Frontend, "Updater: check failed: {}", reply->errorString().toStdString());
++            emit Failed(tr("Pas de connexion au serveur de mises à jour."));
++            return;
++        }
++        const QJsonObject o = QJsonDocument::fromJson(reply->readAll()).object();
++        latest = o.value(QStringLiteral("tag_name")).toString();
++        asset_url.clear();
++        for (const auto& a : o.value(QStringLiteral("assets")).toArray()) {
++            const QJsonObject ao = a.toObject();
++            if (ao.value(QStringLiteral("name")).toString().endsWith(QStringLiteral(".zip"))) {
++                asset_url = ao.value(QStringLiteral("browser_download_url")).toString();
++            }
++        }
++        if (VersionNumber(latest) > VersionNumber(CurrentVersion()) && !asset_url.isEmpty()) {
++            LOG_INFO(Frontend, "Updater: {} available (current {})", latest.toStdString(),
++                     CurrentVersion().toStdString());
++            emit Available(latest);
++        } else {
++            emit UpToDate();
++        }
++    });
++}
++
++void CoopUpdater::Install() {
++    if (busy || asset_url.isEmpty()) {
++        return;
++    }
++    busy = true;
++    const QString tmp = AppDir() + QStringLiteral("/update_tmp");
++    QDir(tmp).removeRecursively();
++    QDir().mkpath(tmp);
++    auto* file = new QFile(tmp + QStringLiteral("/update.zip"), this);
++    if (!file->open(QIODevice::WriteOnly)) {
++        busy = false;
++        emit Failed(tr("Impossible d'écrire dans le dossier de l'application."));
++        return;
++    }
++    QNetworkRequest request{QUrl(asset_url)};
++    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("ie-coop-updater"));
++    QNetworkReply* reply = nam->get(request);
++    connect(reply, &QNetworkReply::readyRead, this, [reply, file] { file->write(reply->readAll()); });
++    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 done, qint64 total) {
++        emit Progress(done, total,
++                      tr("Téléchargement de %1 : %2 / %3 Mo")
++                          .arg(latest)
++                          .arg(done / 1048576)
++                          .arg(total > 0 ? total / 1048576 : 0));
++    });
++    connect(reply, &QNetworkReply::finished, this, [this, reply, file] {
++        reply->deleteLater();
++        file->write(reply->readAll());
++        file->close();
++        file->deleteLater();
++        if (reply->error() != QNetworkReply::NoError) {
++            busy = false;
++            emit Failed(tr("Téléchargement interrompu : %1").arg(reply->errorString()));
++            return;
++        }
++        Extract(file->fileName());
++    });
++}
++
++void CoopUpdater::Extract(const QString& zip) {
++    emit Progress(0, 0, tr("Décompression..."));
++    const QString out = AppDir() + QStringLiteral("/update_tmp/files");
++    QDir().mkpath(out);
++    auto* tar = new QProcess(this);
++    tar->setProgram(QStringLiteral("C:/Windows/System32/tar.exe"));
++    tar->setArguments({QStringLiteral("-xf"), QDir::toNativeSeparators(zip), QStringLiteral("-C"),
++                       QDir::toNativeSeparators(out)});
++    connect(tar, &QProcess::finished, this, [this, tar, out](int code, QProcess::ExitStatus) {
++        tar->deleteLater();
++        // The zip holds a folder with the application inside
++        QString root;
++        QDirIterator it(out, {QStringLiteral("azahar.exe")}, QDir::Files,
++                        QDirIterator::Subdirectories);
++        if (it.hasNext()) {
++            root = QFileInfo(it.next()).absolutePath();
++        }
++        if (code != 0 || root.isEmpty()) {
++            busy = false;
++            emit Failed(tr("La mise à jour téléchargée est illisible."));
++            return;
++        }
++        emit Progress(0, 0, tr("Installation..."));
++        QString error;
++        if (!CopyTree(root, error)) {
++            busy = false;
++            emit Failed(error);
++            return;
++        }
++        LOG_INFO(Frontend, "Updater: {} installed", latest.toStdString());
++        busy = false;
++        emit Installed();
++    });
++    tar->start();
++}
++
++bool CoopUpdater::CopyTree(const QString& from, QString& error) {
++    const QString app = AppDir();
++    QDirIterator it(from, QDir::Files, QDirIterator::Subdirectories);
++    while (it.hasNext()) {
++        const QString src = it.next();
++        const QString rel = QDir(from).relativeFilePath(src);
++        if (rel.startsWith(QStringLiteral("user/")) || rel == QStringLiteral("user")) {
++            continue; // never touch the player's data
++        }
++        const QString dest = app + QLatin1Char('/') + rel;
++        QDir().mkpath(QFileInfo(dest).absolutePath());
++        if (QFile::exists(dest) && !QFile::remove(dest)) {
++            // Files in use (the running exe, its DLLs) can still be renamed
++            QFile::remove(dest + QStringLiteral(".old"));
++            if (!QFile::rename(dest, dest + QStringLiteral(".old"))) {
++                error = tr("Fichier bloqué : %1").arg(rel);
++                return false;
++            }
++        }
++        if (!QFile::copy(src, dest)) {
++            error = tr("Copie impossible : %1").arg(rel);
++            return false;
++        }
++    }
++    return true;
 +}
