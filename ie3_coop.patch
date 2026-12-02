@@ -2985,7 +2985,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +};diff -uN a/src/citra_qt/coop/coop.cpp b/src/citra_qt/coop/coop.cpp
 --- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,3599 @@
+@@ -0,0 +1,4228 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -3018,6 +3018,9 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +#include <QDialogButtonBox>
 +#include <QFileDialog>
 +#include <QCheckBox>
++#include <QComboBox>
++#include <QCompleter>
++#include <QTabWidget>
 +#include <QDateTime>
 +#include <QInputDialog>
 +#include <QFormLayout>
@@ -3134,6 +3137,9 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +std::filesystem::path ToFsPath(const std::string& utf8) {
 +    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
 +}
++
++// Defined with the 1v1 editor: puts every item back to x99 in the 1v1 save
++void RefillVersusItems(const std::string& sdmc_root, int game);
 +} // namespace
 +
 +CoopController::CoopController(QMainWindow* window_, Core::System& system_,
@@ -4129,6 +4135,11 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        if (!PrepareVersusStorage(dir, error)) {
 +            ShowMessage(tr("Match 1v1"), error, true);
 +            return;
++        }
++        if (settings->value(QStringLiteral("versus_refill_%1").arg(QString::fromLatin1(GAMES[GameIndex()].key)),
++                            true)
++                .toBool()) {
++            RefillVersusItems(dir, GameIndex());
 +        }
 +        saved_sdmc = FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir);
 +        FileUtil::UpdateUserPath(FileUtil::UserPath::SDMCDir, dir);
@@ -5632,13 +5643,199 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    "QDialog{background:#0b1226;} QLabel{color:#dbe6ff;font:13px 'Segoe UI';}"
 +    "QListWidget{background:#0e1834;color:#e6eeff;border:1px solid #2c3d6e;font:13px 'Segoe UI';}"
 +    "QListWidget::item:selected{background:#2ec4ff;color:#0a1020;}"
-+    "QLineEdit,QSpinBox{background:#0e1834;color:white;border:1px solid #3a4d80;padding:4px 6px;"
-+    "font:600 13px 'Segoe UI';}"
++    "QLineEdit,QSpinBox,QComboBox{background:#0e1834;color:white;border:1px solid #3a4d80;"
++    "padding:4px 6px;font:600 13px 'Segoe UI';}"
++    "QComboBox QAbstractItemView{background:#0e1834;color:white;selection-background-color:#2ec4ff;"
++    "selection-color:#0a1020;}"
++    "QCheckBox{color:#dbe6ff;font:600 13px 'Segoe UI';}"
++    "QTabWidget::pane{border:1px solid #2c3d6e;top:-1px;}"
++    "QTabBar::tab{background:#0e1834;color:#9fb2dd;padding:8px 14px;border:1px solid #2c3d6e;"
++    "font:700 12px 'Segoe UI';}"
++    "QTabBar::tab:selected{background:#1a2a55;color:white;border-bottom-color:#ffb020;}"
 +    "QPushButton{color:#dbe6ff;background:rgba(255,255,255,0.06);border:1px solid #4a5e96;"
 +    "padding:7px 12px;font:600 12px 'Segoe UI';}"
 +    "QPushButton:hover{background:rgba(46,196,255,0.18);border-color:#2ec4ff;}"
 +    "QPushButton#main{color:#0a1020;background:#ffb020;border:none;font:italic 900 14px 'Segoe UI';}"
 +    "QPushButton#main:hover{background:#ffc85a;}";
++
++QStringList ReadTsvRows(const QString& path) {
++    QStringList rows;
++    QFile f(path);
++    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return rows;
++    }
++    while (!f.atEnd()) {
++        const QString line = QString::fromUtf8(f.readLine()).trimmed();
++        if (!line.isEmpty() && !line.startsWith(QLatin1Char('#'))) {
++            rows.push_back(line);
++        }
++    }
++    return rows;
++}
++
++// Moves the editor can put in a slot. Chrono Stones: level 1..max_level is stored as is.
++// IE3: the save stores how many times the move was used; times[level - 1] reaches each level.
++struct EditorMove {
++    u32 id = 0;
++    int max_level = 1;
++    std::vector<int> times;
++    QString label;
++};
++
++std::vector<EditorMove> LoadEditorMoves(const QString& path, bool cs) {
++    std::vector<EditorMove> v;
++    for (const QString& line : ReadTsvRows(path)) {
++        const QStringList c = line.split(QLatin1Char('\t'));
++        if (c.size() < (cs ? 5 : 4)) {
++            continue;
++        }
++        EditorMove m;
++        m.id = c[0].toUInt();
++        if (cs) {
++            m.max_level = std::max(1, c[1].toInt());
++            m.label = QStringLiteral("%1   ·   %2 %3").arg(c[4], c[2], c[3]).trimmed();
++        } else {
++            for (const QString& t : c[1].split(QLatin1Char(','))) {
++                m.times.push_back(t.toInt());
++            }
++            m.max_level = std::max<int>(1, static_cast<int>(m.times.size()));
++            m.label = c[3];
++        }
++        v.push_back(m);
++    }
++    return v;
++}
++
++// Equipment: Chrono Stones item ids (slot type 1 boots, 2 gloves, 3 bracelet, 4 pendant, sorted
++// best first); IE3 item positions (offset - 0xC8; slot type 0 boots, 1 accessory: pendant, bracelet
++// or gloves, checked in game)
++struct EditorEquip {
++    u32 id = 0;
++    int type = 0;
++    int bonus = 0;
++    QString name;
++};
++
++std::vector<EditorEquip> LoadEditorEquips(const QString& app, bool cs) {
++    std::vector<EditorEquip> v;
++    if (cs) {
++        for (const QString& line : ReadTsvRows(app + QStringLiteral("equipements_cs.tsv"))) {
++            const QStringList c = line.split(QLatin1Char('\t'));
++            if (c.size() >= 4) {
++                v.push_back({c[0].toUInt(), c[1].toInt(), c[2].toInt(),
++                             QStringLiteral("%1   (+%2)").arg(c[3]).arg(c[2].toInt())});
++            }
++        }
++        return v;
++    }
++    const char* keys[4] = {"boots", "pendant", "bracelet", "gloves"};
++    const int types[4] = {0, 1, 1, 1};
++    for (const QString& line : ReadTsvRows(app + QStringLiteral("objets_ie3.tsv"))) {
++        const QStringList c = line.split(QLatin1Char('\t'));
++        if (c.size() < 2) {
++            continue;
++        }
++        const u32 off = c[0].toUInt();
++        for (int t = 0; t < 4; ++t) {
++            if (off >= 0xC8 && c[1].contains(QLatin1String(keys[t]), Qt::CaseInsensitive)) {
++                v.push_back({off - 0xC8, types[t], 0, c[1]});
++                break;
++            }
++        }
++    }
++    return v;
++}
++
++// Chrono Stones inventory: finds the entry of an item in its group (1..3) and returns its index,
++// adding it (x99) in a free slot when missing and add is set. 0 when absent.
++u32 CsFindOrAddItem(std::vector<u8>& d, int cat, u32 id, bool add) {
++    const CsItemGroup groups[4] = {{0, 0, 0, 0},
++                                   {0x14F4, 512, 12, 0x0000},
++                                   {0x2D00, 336, 16, 0x1000},
++                                   {0x420C, 800, 8, 0x2000}};
++    u32 counter = 0;
++    int free_slot = -1;
++    for (int gi = 1; gi <= 3; ++gi) {
++        const CsItemGroup& g = groups[gi];
++        for (int i = 0; i < g.slot_count; ++i) {
++            const std::size_t o = g.offset + static_cast<std::size_t>(i) * g.size;
++            const u32 item = Rd32(d, o + 4);
++            if (item == 0) {
++                if (gi == cat && free_slot < 0) {
++                    free_slot = i;
++                }
++                continue;
++            }
++            counter = std::max(counter, Rd32(d, o) >> 16);
++            if (gi == cat && item == id) {
++                return Rd32(d, o);
++            }
++        }
++    }
++    if (!add || free_slot < 0 || cat < 1 || cat > 3) {
++        return 0;
++    }
++    const CsItemGroup& g = groups[cat];
++    const std::size_t o = g.offset + static_cast<std::size_t>(free_slot) * g.size;
++    const u32 idx = (((counter + 1) & 0xFFFF) << 16) | (g.base + static_cast<u32>(free_slot));
++    Wr32(d, o, idx);
++    Wr32(d, o + 4, id);
++    if (cat != 3) {
++        Wr32(d, o + 8, 99);
++    }
++    if (cat == 2) {
++        Wr32(d, o + 12, 0);
++    }
++    return idx;
++}
++
++u32 CsItemAtIndex(const std::vector<u8>& d, u32 idx) {
++    for (int i = 0; i < 336; ++i) {
++        const std::size_t o = 0x2D00 + static_cast<std::size_t>(i) * 16;
++        if (Rd32(d, o) == idx && Rd32(d, o + 4) != 0) {
++            return Rd32(d, o + 4);
++        }
++    }
++    return 0;
++}
++
++int Ie3GiveAllItems(std::vector<u8>& d, const QString& table_path) {
++    int added = 0;
++    for (const QString& line : ReadTsvRows(table_path)) {
++        const std::size_t off = line.section(QLatin1Char('\t'), 0, 0).toUInt();
++        if (off >= 0xC8 && off <= 0x4B7 && off < d.size()) {
++            d[off] = 99;
++            ++added;
++        }
++    }
++    return added;
++}
++} // namespace
++
++namespace {
++void RefillVersusItems(const std::string& sdmc_root, int game) {
++    const GameProfile& g = GAMES[game];
++    const bool cs = game == 1;
++    const auto path = ToFsPath(VersusDataDir(sdmc_root, g) + "00000001/" + g.main_save);
++    std::vector<u8> d = ReadFileBytes(path);
++    if (cs) {
++        d = CsXor(d);
++    }
++    if (cs ? !CsValid(d) : d.size() < 0x10000) {
++        return;
++    }
++    const QString app = QCoreApplication::applicationDirPath() + QLatin1Char('/') +
++                        QString::fromLatin1(g.versus_dir) + QLatin1Char('/');
++    if (cs) {
++        CsGiveAllItems(d, app + QStringLiteral("objets_cs.tsv"));
++        WriteFileBytes(path, CsEncrypt(d));
++    } else {
++        Ie3GiveAllItems(d, app + QStringLiteral("objets_ie3.tsv"));
++        FixVersusChecksums(d);
++        WriteFileBytes(path, d);
++    }
++    LOG_INFO(Network, "Versus: items refilled to 99 ({})", g.key);
++}
 +} // namespace
 +
 +void CoopController::OpenVersusEditor(QWidget* parent) {
@@ -5669,6 +5866,37 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    }
 +    const auto ie3_base = LoadIe3Base(app + QStringLiteral("stats_ie3.tsv"));
 +    const auto ie3_exp = LoadIe3Exp(app + QStringLiteral("exp_ie3.tsv"));
++    const auto move_list =
++        LoadEditorMoves(app + (cs ? QStringLiteral("techniques_cs.tsv") : QStringLiteral("techniques_ie3.tsv")), cs);
++    std::map<u32, EditorMove> move_by_id;
++    for (const EditorMove& m : move_list) {
++        move_by_id.emplace(m.id, m);
++    }
++    std::vector<std::pair<u32, QString>> spirits;
++    if (cs) {
++        for (const QString& line : ReadTsvRows(app + QStringLiteral("esprits_cs.tsv"))) {
++            const QStringList c = line.split(QLatin1Char('\t'));
++            if (c.size() >= 2) {
++                spirits.emplace_back(c[0].toUInt(), c[1]);
++            }
++        }
++    }
++    const auto equips = LoadEditorEquips(app, cs);
++    std::set<u32> equip_ids;
++    for (const EditorEquip& e : equips) {
++        equip_ids.insert(e.id);
++    }
++    struct EquipSlot {
++        QString label;
++        std::size_t off;
++        int type;
++    };
++    const std::vector<EquipSlot> equip_slots =
++        cs ? std::vector<EquipSlot>{{tr("Chaussures"), 0x44, 1}, {tr("Bracelet"), 0x48, 3},
++                                    {tr("Pendentif"), 0x4C, 4}, {tr("Gants (gardien)"), 0x50, 2}}
++           : std::vector<EquipSlot>{{tr("Chaussures"), 0x10, 0}, {tr("Accessoire 1"), 0x12, 1},
++                                    {tr("Accessoire 2"), 0x14, 1}};
++    constexpr u32 UNKNOWN_ITEM = 0xFFFFFFFF;
 +
 +    // Players of the save
 +    std::vector<EditorPlayer> players;
@@ -5702,7 +5930,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    QDialog dlg(parent ? parent : window);
 +    dlg.setWindowTitle(tr("Éditeur 1v1 : %1").arg(GameName()));
 +    dlg.setStyleSheet(QString::fromLatin1(EDITOR_STYLE));
-+    dlg.resize(980, 640);
++    dlg.resize(1080, 700);
 +    auto* root = new QVBoxLayout(&dlg);
 +    auto* title = new QLabel(tr("ÉDITEUR 1v1  ·  %1  ·  %2 joueurs").arg(GameName().toUpper()).arg(players.size()), &dlg);
 +    title->setStyleSheet(QStringLiteral("font: italic 900 20px 'Segoe UI'; color: white;"));
@@ -5719,13 +5947,12 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    body->addLayout(left, 4);
 +
 +    auto* right = new QVBoxLayout;
-+    body->addLayout(right, 6);
++    body->addLayout(right, 7);
 +    auto* player_title = new QLabel(&dlg);
 +    player_title->setStyleSheet(QStringLiteral("font: italic 900 18px 'Segoe UI'; color: #ffb020;"));
 +    right->addWidget(player_title);
-+    auto* grid = new QGridLayout;
-+    grid->setHorizontalSpacing(14);
-+    right->addLayout(grid);
++    auto* tabs = new QTabWidget(&dlg);
++    right->addWidget(tabs, 1);
 +
 +    auto make_spin = [&](int lo, int hi) {
 +        auto* s = new QSpinBox(&dlg);
@@ -5733,6 +5960,36 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        s->setMinimumWidth(90);
 +        return s;
 +    };
++    auto make_combo = [&](const std::vector<std::pair<u32, QString>>& entries, const QString& none) {
++        auto* c = new QComboBox(&dlg);
++        c->setEditable(true);
++        c->setInsertPolicy(QComboBox::NoInsert);
++        c->addItem(none, QVariant::fromValue<qulonglong>(0));
++        for (const auto& [id, name] : entries) {
++            c->addItem(name, QVariant::fromValue<qulonglong>(id));
++        }
++        c->completer()->setFilterMode(Qt::MatchContains);
++        c->completer()->setCompletionMode(QCompleter::PopupCompletion);
++        c->setMaxVisibleItems(20);
++        c->setMinimumWidth(340);
++        return c;
++    };
++    auto combo_id = [](QComboBox* c) {
++        return static_cast<u32>(c->currentData().toULongLong());
++    };
++    auto combo_set = [](QComboBox* c, u32 id, const QString& unknown) {
++        int i = c->findData(QVariant::fromValue<qulonglong>(id));
++        if (i < 0) {
++            c->addItem(unknown, QVariant::fromValue<qulonglong>(id));
++            i = c->count() - 1;
++        }
++        c->setCurrentIndex(i);
++    };
++
++    // --- page 1: level and stats
++    auto* stats_page = new QWidget(&dlg);
++    auto* grid = new QGridLayout(stats_page);
++    grid->setHorizontalSpacing(14);
 +    int row = 0;
 +    grid->addWidget(new QLabel(tr("Niveau"), &dlg), row, 0);
 +    QSpinBox* level = make_spin(1, 99);
@@ -5771,24 +6028,115 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    }
 +    auto* freedom_label = new QLabel(&dlg);
 +    grid->addWidget(freedom_label, row++, 0, 1, 3);
++    grid->setRowStretch(row, 1);
++    tabs->addTab(stats_page, tr("NIVEAU && STATS"));
++
++    // --- page 2: moves
++    std::vector<std::pair<u32, QString>> move_entries;
++    for (const EditorMove& m : move_list) {
++        move_entries.emplace_back(m.id, m.label);
++    }
++    auto* moves_page = new QWidget(&dlg);
++    auto* mgrid = new QGridLayout(moves_page);
++    mgrid->setHorizontalSpacing(12);
++    auto* mhead = new QLabel(cs ? tr("Les 6 techniques du joueur (tape un nom pour chercher). "
++                                     "Les cases 5 et 6 sont celles des manuels.")
++                                : tr("Les 6 techniques du joueur (tape un nom pour chercher). "
++                                     "Les cases 5 et 6 sont celles des manuels."),
++                             &dlg);
++    mhead->setWordWrap(true);
++    mhead->setStyleSheet(QStringLiteral("color:#2ec4ff; font-weight:700;"));
++    mgrid->addWidget(mhead, 0, 0, 1, 4);
++    std::array<QComboBox*, 6> move_box{};
++    std::array<QSpinBox*, 6> move_lvl{};
++    for (int k = 0; k < 6; ++k) {
++        mgrid->addWidget(new QLabel(tr("Technique %1").arg(k + 1), &dlg), k + 1, 0);
++        move_box[k] = make_combo(move_entries, tr("(aucune)"));
++        mgrid->addWidget(move_box[k], k + 1, 1);
++        mgrid->addWidget(new QLabel(tr("niveau"), &dlg), k + 1, 2);
++        move_lvl[k] = make_spin(1, 5);
++        move_lvl[k]->setMinimumWidth(70);
++        mgrid->addWidget(move_lvl[k], k + 1, 3);
++    }
++    auto* moves_max = new QPushButton(tr("Toutes ses techniques au niveau max"), &dlg);
++    mgrid->addWidget(moves_max, 7, 1);
++    mgrid->setRowStretch(8, 1);
++    mgrid->setColumnStretch(1, 1);
++    tabs->addTab(moves_page, tr("TECHNIQUES"));
++
++    // --- page 3: fighting spirit (Chrono Stones) and equipment
++    auto* gear_page = new QWidget(&dlg);
++    auto* ggrid = new QGridLayout(gear_page);
++    ggrid->setHorizontalSpacing(12);
++    int grow = 0;
++    QComboBox* spirit = nullptr;
++    QSpinBox* spirit_lvl = nullptr;
++    QCheckBox* invoke = nullptr;
++    QCheckBox* armed = nullptr;
++    QPushButton* spirit_all = nullptr;
++    if (cs) {
++        auto* shead = new QLabel(tr("ESPRIT GUERRIER"), &dlg);
++        shead->setStyleSheet(QStringLiteral("color:#2ec4ff; font-weight:800;"));
++        ggrid->addWidget(shead, grow++, 0, 1, 3);
++        ggrid->addWidget(new QLabel(tr("Esprit"), &dlg), grow, 0);
++        spirit = make_combo(spirits, tr("(aucun)"));
++        ggrid->addWidget(spirit, grow++, 1, 1, 2);
++        ggrid->addWidget(new QLabel(tr("Niveau de l'esprit"), &dlg), grow, 0);
++        spirit_lvl = make_spin(1, 6);
++        ggrid->addWidget(spirit_lvl, grow++, 1);
++        invoke = new QCheckBox(tr("Peut invoquer son esprit"), &dlg);
++        armed = new QCheckBox(tr("Armure (Armed)"), &dlg);
++        ggrid->addWidget(invoke, grow, 1);
++        ggrid->addWidget(armed, grow++, 2);
++        spirit_all = new QPushButton(tr("Esprit + Armure pour TOUS les joueurs"), &dlg);
++        spirit_all->setToolTip(tr("Ceux qui ont un esprit : invocation + armure + niveau max.\n"
++                                  "Ceux qui n'en ont pas reçoivent l'esprit choisi ci-dessus."));
++        ggrid->addWidget(spirit_all, grow++, 1, 1, 2);
++    }
++    auto* ehead = new QLabel(tr("ÉQUIPEMENT"), &dlg);
++    ehead->setStyleSheet(QStringLiteral("color:#2ec4ff; font-weight:800;"));
++    ggrid->addWidget(ehead, grow++, 0, 1, 3);
++    std::vector<QComboBox*> equip_box;
++    for (const EquipSlot& s : equip_slots) {
++        std::vector<std::pair<u32, QString>> entries;
++        for (const EditorEquip& e : equips) {
++            if (e.type == s.type) {
++                entries.emplace_back(e.id, e.name);
++            }
++        }
++        ggrid->addWidget(new QLabel(s.label, &dlg), grow, 0);
++        auto* c = make_combo(entries, tr("(rien)"));
++        ggrid->addWidget(c, grow++, 1, 1, 2);
++        equip_box.push_back(c);
++    }
++    ggrid->setRowStretch(grow, 1);
++    ggrid->setColumnStretch(1, 1);
++    tabs->addTab(gear_page, cs ? tr("ESPRIT GUERRIER && ÉQUIPEMENT") : tr("ÉQUIPEMENT"));
++
 +    auto* player_buttons = new QHBoxLayout;
 +    auto* max_one = new QPushButton(tr("Ce joueur au max"), &dlg);
 +    auto* max_all = new QPushButton(tr("TOUS les joueurs au max"), &dlg);
++    max_one->setToolTip(tr("Niveau 99, stats, techniques au niveau max%1 et meilleur équipement.")
++                            .arg(cs ? tr(", esprit invoqué + armure") : QString()));
++    max_all->setToolTip(max_one->toolTip());
 +    player_buttons->addWidget(max_one);
 +    player_buttons->addWidget(max_all);
 +    player_buttons->addStretch(1);
 +    right->addLayout(player_buttons);
-+    right->addStretch(1);
 +
 +    auto* bottom = new QHBoxLayout;
 +    auto* items = new QPushButton(tr("Donner tous les objets (x99)"), &dlg);
 +    auto* money = new QPushButton(tr("Prestige et amitié au max"), &dlg);
++    const QString refill_key = QStringLiteral("versus_refill_%1").arg(QString::fromLatin1(g.key));
++    auto* refill = new QCheckBox(tr("Objets illimités (remis à 99 à chaque 1v1)"), &dlg);
++    refill->setChecked(settings->value(refill_key, true).toBool());
 +    auto* status = new QLabel(&dlg);
 +    auto* save = new QPushButton(tr("ENREGISTRER"), &dlg);
 +    save->setObjectName(QStringLiteral("main"));
 +    auto* close = new QPushButton(tr("Fermer"), &dlg);
 +    bottom->addWidget(items);
 +    bottom->addWidget(money);
++    bottom->addWidget(refill);
 +    bottom->addWidget(status, 1);
 +    bottom->addWidget(save);
 +    bottom->addWidget(close);
@@ -5806,6 +6154,99 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        }
 +        return ie3_exp[type][std::clamp(lvl, 1, 99) - 1];
 +    };
++    auto move_max = [&](u32 id) {
++        const auto it = move_by_id.find(id);
++        return it != move_by_id.end() ? it->second.max_level : 1;
++    };
++    // IE3: level reached with a "times used" counter, and the counter for a level
++    auto ie3_level = [&](u32 id, int times) {
++        const auto it = move_by_id.find(id);
++        if (it == move_by_id.end()) {
++            return 1;
++        }
++        int lvl = 0;
++        for (int t : it->second.times) {
++            lvl += times >= t ? 1 : 0;
++        }
++        return std::max(1, lvl);
++    };
++    auto ie3_times = [&](u32 id, int lvl) {
++        const auto it = move_by_id.find(id);
++        if (it == move_by_id.end() || it->second.times.empty()) {
++            return 0;
++        }
++        return it->second.times[std::clamp<int>(lvl, 1, static_cast<int>(it->second.times.size())) - 1];
++    };
++    auto equip_value = [&](std::size_t off, const EquipSlot& s) -> u32 {
++        if (!cs) {
++            return Rd16(d, off + s.off);
++        }
++        const u32 idx = Rd32(d, off + s.off);
++        if (idx == 0) {
++            return 0;
++        }
++        const u32 id = CsItemAtIndex(d, idx);
++        return id != 0 ? id : UNKNOWN_ITEM;
++    };
++    auto write_equip = [&](std::size_t off, const EquipSlot& s, u32 id) {
++        if (id == UNKNOWN_ITEM) {
++            return;
++        }
++        if (!cs) {
++            Wr16(d, off + s.off, static_cast<u16>(id));
++            return;
++        }
++        Wr32(d, off + s.off, id != 0 ? CsFindOrAddItem(d, 2, id, true) : 0);
++    };
++    // Best equipment of a slot type still available (each item exists 99 times)
++    auto best_equip = [&](int type, std::map<u32, int>& use) -> u32 {
++        for (const EditorEquip& e : equips) {
++            if (e.type == type && use[e.id] < 99) {
++                ++use[e.id];
++                return e.id;
++            }
++        }
++        return 0;
++    };
++    auto equip_use = [&](std::size_t skip) {
++        std::map<u32, int> use;
++        for (std::size_t i = 0; i < players.size(); ++i) {
++            if (i == skip) {
++                continue;
++            }
++            for (const EquipSlot& s : equip_slots) {
++                const u32 v = equip_value(players[i].offset, s);
++                if (v != 0 && v != UNKNOWN_ITEM) {
++                    ++use[v];
++                }
++            }
++        }
++        return use;
++    };
++    auto fix_equip_counts = [&] {
++        if (!cs) {
++            return;
++        }
++        std::map<u32, int> used;
++        for (const EditorPlayer& p : players) {
++            for (const EquipSlot& s : equip_slots) {
++                if (const u32 idx = Rd32(d, p.offset + s.off); idx != 0) {
++                    ++used[idx];
++                }
++            }
++        }
++        for (int i = 0; i < 336; ++i) {
++            const std::size_t o = 0x2D00 + static_cast<std::size_t>(i) * 16;
++            const u32 id = Rd32(d, o + 4);
++            if (id == 0 || !equip_ids.count(id)) {
++                continue;
++            }
++            const int n = used[Rd32(d, o)];
++            Wr32(d, o + 12, static_cast<u32>(n));
++            Wr32(d, o + 8, std::max<u32>(Rd32(d, o + 8), static_cast<u32>(n)));
++        }
++    };
++
 +    auto refresh_totals = [&] {
 +        if (current < 0) {
 +            return;
@@ -5860,6 +6301,18 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +            for (int k = 0; k < 8; ++k) {
 +                stats[k]->setValue(static_cast<s16>(Rd16(d, p.offset + 0x2C + 2 * k)));
 +            }
++            for (int k = 0; k < 6; ++k) {
++                const std::size_t o = p.offset + 0x58 + 12 * static_cast<std::size_t>(k);
++                const u32 id = Rd32(d, o);
++                combo_set(move_box[k], id, tr("Technique #%1").arg(id, 8, 16, QLatin1Char('0')));
++                move_lvl[k]->setRange(1, std::max<int>(move_max(id), d[o + 4]));
++                move_lvl[k]->setValue(std::max<int>(1, d[o + 4]));
++            }
++            const u32 sid = Rd32(d, p.offset + 0x3C);
++            combo_set(spirit, sid, tr("Esprit #%1").arg(sid, 8, 16, QLatin1Char('0')));
++            spirit_lvl->setValue(std::clamp<int>(d[p.offset + 0x40], 1, 6));
++            invoke->setChecked((d[p.offset + 0x22] & 0x08) != 0);
++            armed->setChecked((d[p.offset + 0x22] & 0x10) != 0);
 +        } else {
 +            level->setValue(std::max<int>(1, d[p.offset + 0x4A]));
 +            fp->setValue(Rd16(d, p.offset + 0x18));
@@ -5867,6 +6320,17 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +            for (int k = 0; k < 7; ++k) {
 +                stats[k]->setValue(static_cast<s8>(d[p.offset + 0x4F + IE3_TRAINED_POS[k]]));
 +            }
++            for (int k = 0; k < 6; ++k) {
++                const u32 id = Rd16(d, p.offset + 0x38 + 2 * k);
++                combo_set(move_box[k], id, tr("Technique #%1").arg(id));
++                move_lvl[k]->setRange(1, move_max(id));
++                move_lvl[k]->setValue(ie3_level(id, d[p.offset + 0x44 + k]));
++            }
++        }
++        for (std::size_t s = 0; s < equip_slots.size(); ++s) {
++            const u32 v = equip_value(p.offset, equip_slots[s]);
++            combo_set(equip_box[s], v,
++                      v == UNKNOWN_ITEM ? tr("(objet actuel)") : tr("Objet #%1").arg(v));
 +        }
 +        loading = false;
 +        refresh_totals();
@@ -5884,6 +6348,33 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +            for (int k = 0; k < 8; ++k) {
 +                Wr16(d, p.offset + 0x2C + 2 * k, static_cast<u16>(stats[k]->value()));
 +            }
++            for (int k = 0; k < 6; ++k) {
++                const std::size_t o = p.offset + 0x58 + 12 * static_cast<std::size_t>(k);
++                const u32 id = combo_id(move_box[k]);
++                if (id != Rd32(d, o)) {
++                    Wr32(d, o, id);
++                    d[o + 5] = id != 0 ? 0 : 1; // times used since the last level
++                }
++                d[o + 4] = static_cast<u8>(id != 0 ? move_lvl[k]->value() : 1);
++                Wr32(d, o + 6, 1); // learned
++            }
++            const u32 sid = combo_id(spirit);
++            if (sid != Rd32(d, p.offset + 0x3C)) {
++                Wr32(d, p.offset + 0x3C, sid);
++                d[p.offset + 0x41] = 0;
++                if (sid != 0) {
++                    CsFindOrAddItem(d, 2, sid, true);
++                }
++            }
++            d[p.offset + 0x40] = static_cast<u8>(sid != 0 ? spirit_lvl->value() : 1);
++            u8 flags = static_cast<u8>(d[p.offset + 0x22] & ~0x18);
++            if (sid != 0 && (invoke->isChecked() || armed->isChecked())) {
++                flags |= 0x08;
++            }
++            if (sid != 0 && armed->isChecked()) {
++                flags |= 0x10;
++            }
++            d[p.offset + 0x22] = flags;
 +        } else {
 +            d[p.offset + 0x4A] = static_cast<u8>(level->value());
 +            if (const u32 exp = exp_for(p.id, level->value()); exp != 0) {
@@ -5899,10 +6390,46 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +                Wr16(d, p.offset + 0x34, static_cast<u16>(it->second.fp + fp->value()));
 +                Wr16(d, p.offset + 0x36, static_cast<u16>(it->second.tp + tp->value()));
 +            }
++            for (int k = 0; k < 6; ++k) {
++                const u32 id = combo_id(move_box[k]);
++                const std::size_t o = p.offset + 0x38 + 2 * static_cast<std::size_t>(k);
++                u8& times = d[p.offset + 0x44 + k];
++                if (id != Rd16(d, o)) {
++                    Wr16(d, o, static_cast<u16>(id));
++                    times = static_cast<u8>(id != 0 ? ie3_times(id, move_lvl[k]->value()) : 0);
++                } else if (id != 0 && ie3_level(id, times) != move_lvl[k]->value()) {
++                    times = static_cast<u8>(ie3_times(id, move_lvl[k]->value()));
++                }
++            }
++        }
++        for (std::size_t s = 0; s < equip_slots.size(); ++s) {
++            const u32 v = combo_id(equip_box[s]);
++            if (v != equip_value(p.offset, equip_slots[s])) {
++                write_equip(p.offset, equip_slots[s], v);
++            }
 +        }
 +        dirty = true;
 +    };
-+    auto max_player = [&](std::size_t i) {
++    auto max_moves = [&](const EditorPlayer& p) {
++        for (int k = 0; k < 6; ++k) {
++            if (cs) {
++                const std::size_t o = p.offset + 0x58 + 12 * static_cast<std::size_t>(k);
++                const u32 id = Rd32(d, o);
++                if (id != 0) {
++                    d[o + 4] = static_cast<u8>(std::max<int>(d[o + 4], move_max(id)));
++                    Wr32(d, o + 6, 1);
++                }
++            } else {
++                const u32 id = Rd16(d, p.offset + 0x38 + 2 * k);
++                const auto it = move_by_id.find(id);
++                if (id != 0 && it != move_by_id.end() && it->second.times.size() > 1) {
++                    d[p.offset + 0x44 + k] = static_cast<u8>(
++                        std::max<int>(d[p.offset + 0x44 + k], it->second.times.back()));
++                }
++            }
++        }
++    };
++    auto max_player = [&](std::size_t i, std::map<u32, int>& use) {
 +        const EditorPlayer& p = players[i];
 +        if (cs) {
 +            d[p.offset + 0x12] = 99;
@@ -5912,6 +6439,19 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +                sum += 99;
 +            }
 +            Wr16(d, p.offset + 0x10, static_cast<u16>(std::max<int>(sum, static_cast<s16>(Rd16(d, p.offset + 0x10)))));
++            if (Rd32(d, p.offset + 0x3C) != 0) {
++                d[p.offset + 0x40] = 6;
++                d[p.offset + 0x22] |= 0x18;
++            }
++            for (const EquipSlot& s : equip_slots) {
++                // Gloves only for the players already wearing some (goalkeepers)
++                if (s.type == 2 && Rd32(d, p.offset + s.off) == 0) {
++                    continue;
++                }
++                if (const u32 best = best_equip(s.type, use); best != 0) {
++                    write_equip(p.offset, s, best);
++                }
++            }
 +        } else {
 +            d[p.offset + 0x4A] = 99;
 +            if (const u32 exp = exp_for(p.id, 99); exp != 0) {
@@ -5927,6 +6467,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +                Wr16(d, p.offset + 0x36, static_cast<u16>(it->second.tp + 50));
 +            }
 +        }
++        max_moves(p);
 +        dirty = true;
 +    };
 +
@@ -5937,8 +6478,13 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +            if (!f.isEmpty() && !players[i].name.contains(f, Qt::CaseInsensitive)) {
 +                continue;
 +            }
-+            const int lvl = cs ? d[players[i].offset + 0x12] : d[players[i].offset + 0x4A];
-+            auto* it = new QListWidgetItem(tr("%1   ·   niv. %2").arg(players[i].name).arg(lvl), list);
++            const std::size_t o = players[i].offset;
++            const int lvl = cs ? d[o + 0x12] : d[o + 0x4A];
++            QString extra;
++            if (cs && Rd32(d, o + 0x3C) != 0) {
++                extra = (d[o + 0x22] & 0x10) ? tr("   ·   esprit + armure") : tr("   ·   esprit");
++            }
++            auto* it = new QListWidgetItem(tr("%1   ·   niv. %2%3").arg(players[i].name).arg(lvl).arg(extra), list);
 +            it->setData(Qt::UserRole, static_cast<int>(i));
 +        }
 +    };
@@ -5965,44 +6511,113 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    if (freedom) {
 +        connect(freedom, qOverload<int>(&QSpinBox::valueChanged), &dlg, on_change);
 +    }
++    for (int k = 0; k < 6; ++k) {
++        connect(move_lvl[k], qOverload<int>(&QSpinBox::valueChanged), &dlg, on_change);
++        connect(move_box[k], qOverload<int>(&QComboBox::currentIndexChanged), &dlg, [&, k] {
++            if (loading) {
++                return;
++            }
++            // A new move starts at its max level
++            const u32 id = combo_id(move_box[k]);
++            loading = true;
++            move_lvl[k]->setRange(1, move_max(id));
++            move_lvl[k]->setValue(move_max(id));
++            loading = false;
++            on_change();
++        });
++    }
++    for (QComboBox* c : equip_box) {
++        connect(c, qOverload<int>(&QComboBox::currentIndexChanged), &dlg, on_change);
++    }
++    if (cs) {
++        connect(spirit, qOverload<int>(&QComboBox::currentIndexChanged), &dlg, [&] {
++            if (loading) {
++                return;
++            }
++            if (combo_id(spirit) != 0) {
++                loading = true;
++                invoke->setChecked(true);
++                armed->setChecked(true);
++                spirit_lvl->setValue(6);
++                loading = false;
++            }
++            on_change();
++        });
++        connect(spirit_lvl, qOverload<int>(&QSpinBox::valueChanged), &dlg, on_change);
++        connect(invoke, &QCheckBox::toggled, &dlg, on_change);
++        connect(armed, &QCheckBox::toggled, &dlg, [&](bool on) {
++            if (on && !loading) {
++                loading = true;
++                invoke->setChecked(true);
++                loading = false;
++            }
++            on_change();
++        });
++        connect(spirit_all, &QPushButton::clicked, &dlg, [&] {
++            const u32 chosen = combo_id(spirit);
++            int given = 0;
++            for (const EditorPlayer& p : players) {
++                if (Rd32(d, p.offset + 0x3C) == 0) {
++                    if (chosen == 0) {
++                        continue;
++                    }
++                    Wr32(d, p.offset + 0x3C, chosen);
++                    d[p.offset + 0x41] = 0;
++                    ++given;
++                }
++                d[p.offset + 0x40] = 6;
++                d[p.offset + 0x22] |= 0x18;
++            }
++            if (chosen != 0) {
++                CsFindOrAddItem(d, 2, chosen, true);
++            }
++            dirty = true;
++            load_player(current);
++            fill_list();
++            status->setText(chosen != 0 && given > 0
++                                ? tr("Esprit + armure pour tous (%1 ont reçu %2) : pense à enregistrer")
++                                      .arg(given)
++                                      .arg(spirit->currentText())
++                                : tr("Esprit + armure pour tous ceux qui ont un esprit : pense à enregistrer"));
++        });
++    }
++    connect(moves_max, &QPushButton::clicked, &dlg, [&] {
++        if (current >= 0) {
++            max_moves(players[current]);
++            dirty = true;
++            load_player(current);
++            status->setText(tr("Techniques au max (pense à enregistrer)"));
++        }
++    });
 +    connect(max_one, &QPushButton::clicked, &dlg, [&] {
 +        if (current >= 0) {
-+            max_player(static_cast<std::size_t>(current));
++            auto use = equip_use(static_cast<std::size_t>(current));
++            max_player(static_cast<std::size_t>(current), use);
 +            load_player(current);
++            fill_list();
 +            status->setText(tr("%1 est au max (pense à enregistrer)").arg(players[current].name));
 +        }
 +    });
 +    connect(max_all, &QPushButton::clicked, &dlg, [&] {
++        std::map<u32, int> use;
 +        for (std::size_t i = 0; i < players.size(); ++i) {
-+            max_player(i);
++            max_player(i, use);
 +        }
 +        load_player(current);
 +        fill_list();
 +        status->setText(tr("Tous les joueurs sont au max (pense à enregistrer)"));
 +    });
 +    connect(items, &QPushButton::clicked, &dlg, [&] {
-+        int added = 0;
-+        if (cs) {
-+            added = CsGiveAllItems(d, app + QStringLiteral("objets_cs.tsv"));
-+        } else {
-+            QFile f(app + QStringLiteral("objets_ie3.tsv"));
-+            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-+                while (!f.atEnd()) {
-+                    const QString line = QString::fromUtf8(f.readLine());
-+                    if (line.startsWith(QLatin1Char('#'))) {
-+                        continue;
-+                    }
-+                    const std::size_t off = line.section(QLatin1Char('\t'), 0, 0).toUInt();
-+                    if (off >= 0xC8 && off <= 0x4B7) {
-+                        d[off] = 99;
-+                        ++added;
-+                    }
-+                }
-+            }
-+        }
++        const int added = cs ? CsGiveAllItems(d, app + QStringLiteral("objets_cs.tsv"))
++                             : Ie3GiveAllItems(d, app + QStringLiteral("objets_ie3.tsv"));
 +        dirty = true;
 +        status->setText(added >= 0 ? tr("Objets donnés (%1) : pense à enregistrer").arg(added)
 +                                   : tr("Liste des objets introuvable."));
++    });
++    connect(refill, &QCheckBox::toggled, &dlg, [&](bool on) {
++        settings->setValue(refill_key, on);
++        status->setText(on ? tr("Objets illimités : tout revient à 99 à chaque lancement du 1v1")
++                           : tr("Objets illimités désactivés"));
 +    });
 +    connect(money, &QPushButton::clicked, &dlg, [&] {
 +        if (cs) {
@@ -6015,14 +6630,18 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        dirty = true;
 +        status->setText(tr("Fait : pense à enregistrer"));
 +    });
-+    connect(save, &QPushButton::clicked, &dlg, [&] {
++    auto write_save = [&] {
++        fix_equip_counts();
 +        std::vector<u8> out = d;
 +        if (cs) {
 +            out = CsEncrypt(out);
 +        } else {
 +            FixVersusChecksums(out);
 +        }
-+        if (WriteFileBytes(save_path, out)) {
++        return WriteFileBytes(save_path, out);
++    };
++    connect(save, &QPushButton::clicked, &dlg, [&] {
++        if (write_save()) {
 +            dirty = false;
 +            fill_list();
 +            status->setText(tr("Enregistré ✓ (tu peux lancer un 1v1)"));
@@ -6035,14 +6654,30 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    if (list->count() > 0) {
 +        list->setCurrentRow(0);
 +    }
-+    if (qEnvironmentVariable("IECOOP_TEST_EDITOR") == QStringLiteral("max")) {
++    const QString test = qEnvironmentVariable("IECOOP_TEST_EDITOR");
++    if (!test.isEmpty()) {
 +        // Development: max everything, give the items, save, keep the window for a screenshot
-+        QTimer::singleShot(800, &dlg, [&] {
-+            max_all->click();
-+            items->click();
-+            money->click();
++        QTimer::singleShot(800, &dlg, [&, test] {
++            if (test.contains(QStringLiteral("max"))) {
++                max_all->click();
++                items->click();
++                money->click();
++            }
++            if (cs && test.contains(QStringLiteral("spirit"))) {
++                combo_set(spirit, spirits.empty() ? 0 : spirits.front().first, QString());
++                spirit_all->click();
++            }
++            if (test.contains(QStringLiteral("moves")) && current >= 0) {
++                // first player: a manual move in slot 5 and 6
++                if (move_list.size() > 10) {
++                    move_box[4]->setCurrentIndex(move_box[4]->findData(QVariant::fromValue<qulonglong>(move_list[3].id)));
++                    move_box[5]->setCurrentIndex(move_box[5]->findData(QVariant::fromValue<qulonglong>(move_list[7].id)));
++                }
++            }
 +            save->click();
 +            list->setCurrentRow(0);
++            const int tab = qEnvironmentVariableIntValue("IECOOP_TEST_TAB");
++            tabs->setCurrentIndex(std::clamp(tab, 0, 2));
 +        });
 +    }
 +    dlg.exec();
@@ -6051,13 +6686,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +            parent ? parent : window, tr("Éditeur 1v1"),
 +            tr("Tu as des modifications non enregistrées. Les enregistrer ?"));
 +        if (answer == QMessageBox::Yes) {
-+            std::vector<u8> out = d;
-+            if (cs) {
-+                out = CsEncrypt(out);
-+            } else {
-+                FixVersusChecksums(out);
-+            }
-+            WriteFileBytes(save_path, out);
++            write_save();
 +        }
 +    }
 +}
@@ -7717,7 +8346,7 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +                                 QColor(255, 77, 109), page);
 +    auto* picks = new CoopTile(tr("MES JOUEURS 1v1"), tr("Choisis ton effectif"),
 +                               QColor(143, 123, 255), page);
-+    auto* editor = new CoopTile(tr("STATS & OBJETS 1v1"), tr("Niveaux, stats, tous les objets"),
++    auto* editor = new CoopTile(tr("STATS & OBJETS 1v1"), tr("Stats, techniques, esprits, armures, objets"),
 +                                QColor(60, 220, 120), page);
 +    connect(editor, &QAbstractButton::clicked, this, [this] { coop->OpenVersusEditor(this); });
 +    grid->addWidget(solo, 0, 0);
