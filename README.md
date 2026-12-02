@@ -30,7 +30,7 @@ Aucune ROM n'est fournie : chaque joueur utilise sa propre copie du jeu.
 2. Lancer `Lancer IE3 Coop.bat` (autoriser le pare-feu Windows au premier lancement).
 3. Tout est expliqué dans `LISEZ-MOI.txt`.
 
-Pour jouer à distance, le plus simple est [Tailscale](https://tailscale.com) chez les deux joueurs.
+Pour jouer à distance : l'hôte reçoit un **code** (ex. `K7M2QX`) et son ami le tape, rien à installer (STUN + perçage NAT, adresses échangées chiffrées via ntfy.sh). En secours (4G/5G, réseau très fermé) : [Tailscale](https://tailscale.com) et l'adresse IP.
 
 ## Code source
 
