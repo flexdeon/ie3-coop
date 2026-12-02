@@ -278,16 +278,18 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
      const u32 random_number = rng.GenerateWord32(0, 0xFFFF);diff -uN a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
 --- a/src/citra_qt/CMakeLists.txt
 +++ b/src/citra_qt/CMakeLists.txt
-@@ -146,6 +146,8 @@
+@@ -146,6 +146,10 @@
      movie/movie_record_dialog.cpp
      movie/movie_record_dialog.h
      movie/movie_record_dialog.ui
 +    coop/coop.cpp
 +    coop/coop.h
++    coop/launcher.cpp
++    coop/launcher.h
      multiplayer/chat_room.cpp
      multiplayer/chat_room.h
      multiplayer/chat_room.ui
-@@ -303,7 +305,7 @@
+@@ -303,7 +307,7 @@
  
  target_link_libraries(citra_qt PRIVATE audio_core citra_common citra_core input_common network video_core)
  target_link_libraries(citra_qt PUBLIC Boost::boost Qt6::Widgets)
@@ -414,7 +416,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
          BootGame(game_path);
 +    } else {
 +        // IE Coop: start screen to choose the game
-+        QTimer::singleShot(400, this, [this] { coop->ShowLauncher(); });
++        QTimer::singleShot(0, this, [this] { coop->ShowLauncher(); });
      }
  }
  
@@ -590,7 +592,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
      }diff -uN a/src/core/netplay.h b/src/core/netplay.h
 --- a/src/core/netplay.h
 +++ b/src/core/netplay.h
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,311 @@
 +// IE3 Coop: lockstep input netplay for Azahar.
 +// Both peers run the same title from the same save data and the same forced
 +// deterministic settings, and exchange their inputs for every HID pad update.
@@ -663,13 +665,14 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +        Error,
 +        Desync,
 +        Info,
++        Chat,
 +    };
 +
 +    using EventCallback = std::function<void(Event, const std::string&)>;
 +
 +    static Netplay& Instance();
 +
-+    static constexpr u32 PROTOCOL_VERSION = 2;
++    static constexpr u32 PROTOCOL_VERSION = 3;
 +
 +    enum class Mode : u8 { Free, Together, Syncing };
 +    static constexpr u16 DEFAULT_PORT = 24900;
@@ -722,6 +725,15 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    void RequestFree();
 +    /// Emulation speed for both players (percent, 0 = unlimited). Sent to the other player.
 +    void SetSharedSpeed(u32 percent);
++    /// Text chat with the other player (Event::Chat on the other side).
++    void SendChat(const std::string& text);
++    /// Input delay follows the ping (computed when the lockstep (re)starts).
++    void SetAutoDelay(bool enabled) {
++        auto_delay = enabled;
++    }
++    u32 GetPingVarianceMs() const {
++        return ping_var_ms.load();
++    }
 +    u32 GetSharedSpeed() const {
 +        return shared_speed.load();
 +    }
@@ -816,6 +828,12 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    std::atomic<bool> desynced{false};
 +    std::atomic<bool> stop_thread{false};
 +    std::atomic<u32> ping_ms{0};
++    std::atomic<u32> ping_var_ms{0};
++    std::atomic<bool> auto_delay{true};
++    u32 AutoDelayTicks() const;
++    void FinishHello(const std::string& their_name);
++    std::string pending_hello_name; // host: waiting for the newer save of the client
++    bool save_requested = false;
 +    std::atomic<u32> input_delay{12};
 +    std::atomic<u64> frame_counter{0};
 +    std::atomic<u64> hashes_matched{0};
@@ -830,6 +848,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    // Received save state waiting to be loaded by the emulation thread
 +    struct PendingState {
 +        u32 epoch = 0;
++        u32 delay = 0;
 +        std::vector<std::string> roots;
 +        std::vector<NetplayFile> files;
 +        std::vector<u8> state;
@@ -887,7 +906,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +} // namespace Corediff -uN a/src/core/netplay.cpp b/src/core/netplay.cpp
 --- a/src/core/netplay.cpp
 +++ b/src/core/netplay.cpp
-@@ -0,0 +1,1607 @@
+@@ -0,0 +1,1802 @@
 +// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
 +
 +#include <algorithm>
@@ -928,6 +947,9 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    PKT_SYNC_READY = 8,
 +    PKT_FREE = 9,
 +    PKT_SPEED = 10,
++    PKT_CHAT = 11,
++    PKT_SAVE_REQ = 12,
++    PKT_SAVE_UP = 13,
 +};
 +
 +class Writer {
@@ -1089,6 +1111,48 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    }
 +    out = ToPath(FileUtil::GetUserPath(base)) / ToPath(rel);
 +    return true;
++}
++
++// Content hash and last write time of the game's own save (title data on the SD card), used to
++// start "together" from the most recent of the two saves.
++void TitleSaveStamp(u64 program_id, u64& hash, u64& mtime) {
++    hash = 0;
++    mtime = 0;
++    fs::path root;
++    if (!ResolveSyncPath(fmt::format("sdmc:Nintendo 3DS/{}/{}/title/{:08x}/{:08x}", ZERO_ID,
++                                     ZERO_ID, static_cast<u32>(program_id >> 32),
++                                     static_cast<u32>(program_id & 0xFFFFFFFF)),
++                         root)) {
++        return;
++    }
++    std::error_code ec;
++    if (!fs::is_directory(root, ec)) {
++        return;
++    }
++    std::vector<fs::path> paths;
++    for (auto it = fs::recursive_directory_iterator(root, ec);
++         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
++        if (it->is_regular_file(ec)) {
++            paths.push_back(it->path());
++        }
++    }
++    std::sort(paths.begin(), paths.end());
++    for (const auto& p : paths) {
++        std::ifstream in(p, std::ios::binary);
++        std::vector<u8> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++        const std::string rel = fs::relative(p, root, ec).generic_string();
++        hash = hash * 0x100000001B3ULL ^ Common::ComputeHash64(rel.data(), rel.size());
++        hash = hash * 0x100000001B3ULL ^ Common::ComputeHash64(data.data(), data.size());
++        const auto wt = fs::last_write_time(p, ec);
++        if (!ec) {
++            const u64 secs = static_cast<u64>(
++                std::chrono::duration_cast<std::chrono::seconds>(wt.time_since_epoch()).count());
++            mtime = std::max(mtime, secs);
++        }
++    }
++    if (hash == 0 && !paths.empty()) {
++        hash = 1;
++    }
 +}
 +
 +// Only these roots may be replaced on the client.
@@ -1411,6 +1475,13 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +                    w.U64(rom_info.size);
 +                    w.U64(rom_info.fingerprint);
 +                    w.Str(nickname);
++                    {
++                        u64 save_hash = 0;
++                        u64 save_time = 0;
++                        TitleSaveStamp(rom_info.program_id, save_hash, save_time);
++                        w.U64(save_hash);
++                        w.U64(save_time);
++                    }
 +                    send_now(w.buf);
 +                    Emit(Event::Info, "Connecté à l'hôte, préparation de la session...");
 +                } else {
@@ -1441,6 +1512,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +
 +        if (enet_peer) {
 +            ping_ms = static_cast<ENetPeer*>(enet_peer)->roundTripTime;
++            ping_var_ms = static_cast<ENetPeer*>(enet_peer)->roundTripTimeVariance;
 +        }
 +        {
 +            static thread_local auto last_stats = std::chrono::steady_clock::now();
@@ -1494,6 +1566,8 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +        theirs.size = r.U64();
 +        theirs.fingerprint = r.U64();
 +        const std::string their_name = r.Str();
++        const u64 their_save_hash = r.U64();
++        const u64 their_save_time = r.U64();
 +        std::string reason;
 +        if (!r.ok || magic != MAGIC) {
 +            reason = "Message invalide.";
@@ -1504,14 +1578,24 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +        } else if (theirs.size != rom_info.size || theirs.fingerprint != rom_info.fingerprint) {
 +            reason = "Votre ROM est différente de celle de l'hôte (version ou dump différent).";
 +        }
-+        NetplaySession built;
-+        if (reason.empty() && !BuildHostSession(built, reason)) {
-+            if (reason.empty()) {
-+                reason = "L'hôte n'a pas pu préparer la session.";
++        if (reason.empty() && start_together && r.ok && their_save_hash != 0) {
++            u64 my_hash = 0;
++            u64 my_time = 0;
++            TitleSaveStamp(rom_info.program_id, my_hash, my_time);
++            if (their_save_hash != my_hash && their_save_time > my_time) {
++                // The friend played more recently: start together from his save
++                pending_hello_name = their_name;
++                save_requested = true;
++                Writer w;
++                w.U8(PKT_SAVE_REQ);
++                Send(std::move(w.buf));
++                Emit(Event::Info, "La sauvegarde de " + their_name +
++                                      " est plus récente : elle est récupérée...");
++                return;
 +            }
 +        }
-+        ENetPeer* peer = static_cast<ENetPeer*>(enet_peer);
 +        if (!reason.empty()) {
++            ENetPeer* peer = static_cast<ENetPeer*>(enet_peer);
 +            Writer w;
 +            w.U8(PKT_REJECT);
 +            w.Str(reason);
@@ -1523,49 +1607,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +            Emit(Event::Info, "Connexion refusée : " + reason);
 +            return;
 +        }
-+        Writer w;
-+        w.U8(PKT_WELCOME);
-+        w.U32(built.input_delay);
-+        w.U64(built.init_time);
-+        w.U64(static_cast<u64>(built.init_ticks));
-+        const auto& s = built.settings;
-+        w.U32(static_cast<u32>(s.cpu_clock_percentage));
-+        w.U8(s.is_new_3ds);
-+        w.U8(s.lle_applets);
-+        w.U32(static_cast<u32>(s.region_value));
-+        w.U32(s.audio_emulation);
-+        w.U8(s.enable_required_online_lle_modules);
-+        w.U8(s.delay_start_for_lle_modules);
-+        w.U32(static_cast<u32>(s.lle_modules.size()));
-+        for (const auto& [name, on] : s.lle_modules) {
-+            w.Str(name);
-+            w.U8(on);
-+        }
-+        w.U32(static_cast<u32>(built.sync_roots.size()));
-+        for (const auto& root : built.sync_roots) {
-+            w.Str(root);
-+        }
-+        w.U32(static_cast<u32>(built.files.size()));
-+        for (const auto& file : built.files) {
-+            w.Str(file.path);
-+            w.Bytes(file.data);
-+        }
-+        w.Str(nickname);
-+        w.U8(built.start_together ? 1 : 0);
-+        ENetPacket* packet =
-+            enet_packet_create(w.buf.data(), w.buf.size(), ENET_PACKET_FLAG_RELIABLE);
-+        enet_peer_send(peer, 0, packet);
-+        enet_host_flush(static_cast<ENetHost*>(enet_host));
-+
-+        built.files.clear();
-+        built.peer_name = their_name;
-+        {
-+            std::scoped_lock lock{session_mutex};
-+            session = std::move(built);
-+            peer_name = their_name;
-+        }
-+        Emit(Event::PeerConnected, their_name + " a rejoint la partie.");
-+        Emit(Event::SessionReady, "Lancement de la partie en coop...");
++        FinishHello(their_name);
 +        return;
 +    }
 +    case PKT_WELCOME: {
@@ -1675,7 +1717,12 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +            ps.files.push_back(std::move(file));
 +        }
 +        ps.state = r.Bytes();
-+        if (!r.ok || ps.state.empty()) {
++        const bool state_ok = r.ok;
++        ps.delay = r.U32();
++        if (!r.ok) {
++            ps.delay = 0;
++        }
++        if (!state_ok || ps.state.empty()) {
 +            Emit(Event::Info, "Partie reçue invalide, synchro ignorée.");
 +            return;
 +        }
@@ -1721,6 +1768,76 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +        }
 +        return;
 +    }
++    case PKT_CHAT: {
++        const std::string text = r.Str();
++        if (r.ok && !text.empty()) {
++            Emit(Event::Chat, text.substr(0, 400));
++        }
++        return;
++    }
++    case PKT_SAVE_REQ: {
++        if (role.load() != Role::Client) {
++            return;
++        }
++        const std::vector<std::string> roots = {fmt::format(
++            "sdmc:Nintendo 3DS/{}/{}/title/{:08x}/{:08x}", ZERO_ID, ZERO_ID,
++            static_cast<u32>(rom_info.program_id >> 32),
++            static_cast<u32>(rom_info.program_id & 0xFFFFFFFF))};
++        std::vector<NetplayFile> files;
++        std::string error;
++        Writer w;
++        w.U8(PKT_SAVE_UP);
++        if (!CollectFiles(roots, files, error)) {
++            files.clear();
++        }
++        w.U32(static_cast<u32>(roots.size()));
++        for (const auto& root : roots) {
++            w.Str(root);
++        }
++        w.U32(static_cast<u32>(files.size()));
++        for (const auto& file : files) {
++            w.Str(file.path);
++            w.Bytes(file.data);
++        }
++        Send(std::move(w.buf));
++        Emit(Event::Info, "Ta sauvegarde est plus récente : elle est envoyée à l'hôte...");
++        return;
++    }
++    case PKT_SAVE_UP: {
++        if (role.load() != Role::Host || !save_requested) {
++            return;
++        }
++        save_requested = false;
++        std::vector<std::string> roots;
++        std::vector<NetplayFile> files;
++        const u32 root_count = r.U32();
++        for (u32 i = 0; i < root_count && r.ok && i < 4; ++i) {
++            roots.push_back(r.Str());
++        }
++        const u32 file_count = r.U32();
++        for (u32 i = 0; i < file_count && r.ok && i < 10000; ++i) {
++            NetplayFile file;
++            file.path = r.Str();
++            file.data = r.Bytes();
++            files.push_back(std::move(file));
++        }
++        std::string error;
++        // Only the title save folder may be replaced this way
++        const std::string expected = fmt::format(
++            "sdmc:Nintendo 3DS/{}/{}/title/{:08x}/{:08x}", ZERO_ID, ZERO_ID,
++            static_cast<u32>(rom_info.program_id >> 32),
++            static_cast<u32>(rom_info.program_id & 0xFFFFFFFF));
++        if (r.ok && roots.size() == 1 && roots[0] == expected && !files.empty() &&
++            WriteSyncFiles(roots, files, true, error)) {
++            Emit(Event::Info, "Sauvegarde de " + pending_hello_name +
++                                  " récupérée (la tienne est copiée dans user/coop_backup).");
++        } else {
++            Emit(Event::Info, "Sauvegarde de l'ami non reçue, ta sauvegarde est utilisée. " +
++                                  error);
++        }
++        FinishHello(pending_hello_name);
++        return;
++    }
 +    case PKT_BYE:
 +        Emit(Event::Info, "L'autre joueur quitte la session.");
 +        return;
@@ -1729,7 +1846,96 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +    }
 +}
 +
++void Netplay::FinishHello(const std::string& their_name) {
++    ENetPeer* peer = static_cast<ENetPeer*>(enet_peer);
++    if (!peer) {
++        return;
++    }
++    NetplaySession built;
++    std::string reason;
++    if (!BuildHostSession(built, reason)) {
++        if (reason.empty()) {
++            reason = "L'hôte n'a pas pu préparer la session.";
++        }
++        Writer w;
++        w.U8(PKT_REJECT);
++        w.Str(reason);
++        ENetPacket* packet =
++            enet_packet_create(w.buf.data(), w.buf.size(), ENET_PACKET_FLAG_RELIABLE);
++        enet_peer_send(peer, 0, packet);
++        enet_host_flush(static_cast<ENetHost*>(enet_host));
++        enet_peer_disconnect_later(peer, 0);
++        Emit(Event::Info, "Connexion refusée : " + reason);
++        return;
++    }
++    Writer w;
++    w.U8(PKT_WELCOME);
++    w.U32(built.input_delay);
++    w.U64(built.init_time);
++    w.U64(static_cast<u64>(built.init_ticks));
++    const auto& s = built.settings;
++    w.U32(static_cast<u32>(s.cpu_clock_percentage));
++    w.U8(s.is_new_3ds);
++    w.U8(s.lle_applets);
++    w.U32(static_cast<u32>(s.region_value));
++    w.U32(s.audio_emulation);
++    w.U8(s.enable_required_online_lle_modules);
++    w.U8(s.delay_start_for_lle_modules);
++    w.U32(static_cast<u32>(s.lle_modules.size()));
++    for (const auto& [name, on] : s.lle_modules) {
++        w.Str(name);
++        w.U8(on);
++    }
++    w.U32(static_cast<u32>(built.sync_roots.size()));
++    for (const auto& root : built.sync_roots) {
++        w.Str(root);
++    }
++    w.U32(static_cast<u32>(built.files.size()));
++    for (const auto& file : built.files) {
++        w.Str(file.path);
++        w.Bytes(file.data);
++    }
++    w.Str(nickname);
++    w.U8(built.start_together ? 1 : 0);
++    ENetPacket* packet =
++        enet_packet_create(w.buf.data(), w.buf.size(), ENET_PACKET_FLAG_RELIABLE);
++    enet_peer_send(peer, 0, packet);
++    enet_host_flush(static_cast<ENetHost*>(enet_host));
++
++    built.files.clear();
++    built.peer_name = their_name;
++    {
++        std::scoped_lock lock{session_mutex};
++        session = std::move(built);
++        peer_name = their_name;
++    }
++    Emit(Event::PeerConnected, their_name + " a rejoint la partie.");
++    Emit(Event::SessionReady, "Lancement de la partie en coop...");
++}
++
++void Netplay::SendChat(const std::string& text) {
++    if (!connected.load() || text.empty()) {
++        return;
++    }
++    Writer w;
++    w.U8(PKT_CHAT);
++    w.Str(text.substr(0, 400));
++    Send(std::move(w.buf));
++}
++
++u32 Netplay::AutoDelayTicks() const {
++    // One way trip + margin for jitter, in HID updates (~234 per second)
++    const double ms = std::clamp(ping_ms.load() / 2.0 + 2.0 * ping_var_ms.load() + 25.0, 35.0, 300.0);
++    return std::clamp<u32>(static_cast<u32>(std::ceil(ms * 234.0 / 1000.0)), 2, 120);
++}
++
 +bool Netplay::BuildHostSession(NetplaySession& s, std::string& error) {
++    if (auto_delay.load() && enet_peer) {
++        // Measured during the connection handshake
++        input_delay = AutoDelayTicks();
++        LOG_INFO(Network, "Coop: auto input delay {} ticks (ping {} ms, variance {} ms)",
++                 input_delay.load(), ping_ms.load(), ping_var_ms.load());
++    }
 +    s.input_delay = input_delay;
 +    s.start_together = start_together;
 +    s.init_time = static_cast<u64>(std::time(nullptr));
@@ -2035,7 +2241,12 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +        w.Bytes(file.data);
 +    }
 +    w.Bytes(state);
-+    LOG_INFO(Network, "Coop: sending state epoch {} ({} bytes)", epoch, w.buf.size());
++    if (auto_delay.load()) {
++        input_delay = AutoDelayTicks();
++    }
++    w.U32(input_delay.load());
++    LOG_INFO(Network, "Coop: sending state epoch {} ({} bytes, delay {} ticks)", epoch,
++             w.buf.size(), input_delay.load());
 +    Send(std::move(w.buf));
 +
 +    const auto start = std::chrono::steady_clock::now();
@@ -2104,6 +2315,9 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 +        remote_inputs.clear();
 +        remote_hashes.clear();
 +        local_hashes.clear();
++    }
++    if (ps.delay >= 2 && ps.delay <= 120) {
++        input_delay = ps.delay;
 +    }
 +    ArmLockstep(ps.epoch);
 +    Writer w;
@@ -2498,7 +2712,7 @@ diff -uN a/CMakeLists.txt b/CMakeLists.txt
 diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 --- a/src/citra_qt/coop/coop.h
 +++ b/src/citra_qt/coop/coop.h
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,197 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#pragma once
@@ -2517,6 +2731,8 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +class QSettings;
 +class QAction;
 +class QNetworkAccessManager;
++class CoopLauncher;
++class CoopOverlay;
 +class QNetworkReply;
 +
 +namespace Core {
@@ -2616,6 +2832,10 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    QByteArray listen_buffer;
 +    std::set<QString> handled_answers;
 +    QString session_code;
++    CoopLauncher* launcher = nullptr;
++    CoopOverlay* overlay = nullptr;
++    bool launcher_mode = false;
++    std::string versus_name;
 +    bool WriteBoostCheats(bool enabled, QString& error);
 +    bool BoostEnabled() const;
 +    QString AskRom(QWidget* parent);
@@ -2628,8 +2848,38 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +public:
 +    /// Writes the chosen players (game ids) into the 1v1 save; returns how many, 0 on error.
 +    int ApplyVersusRoster(const std::set<u32>& picked, QString& error);
-+    /// Startup screen: choose Inazuma Eleven 3 or Chrono Stones, then boot it.
++    /// Startup screen: choose Inazuma Eleven 3 or Chrono Stones, then play alone / coop / 1v1.
 +    void ShowLauncher();
++    void SetLauncherMode(bool on) {
++        launcher_mode = on;
++    }
++
++    // Used by the start screen and the in-game overlay
++    QString RomFor(int game) const;
++    void SetRomFor(int game, const QString& rom);
++    QString Nickname() const;
++    void SetNickname(const QString& nick);
++    bool StartTogether() const;
++    void SetStartTogether(bool on);
++    bool AutoDelay() const;
++    void SetAutoDelay(bool on);
++    bool LaunchSolo(QString& error);
++    bool LaunchHost(QString& code, QString& warning, QString& error);
++    bool LaunchJoin(const QString& code, QString& error);
++    bool LaunchVersusHost(QString& code, QString& warning, QString& error);
++    bool LaunchVersusJoin(const QString& code, QString& error);
++    void LeaveAll();
++    bool HasSession() const;
++    void PickPlayers() {
++        OnVersusPickPlayers();
++    }
++    QString WaitingText() const;
++    QString HudText(int& quality) const;
++    bool CanChat() const;
++    void SendChat(const QString& text);
++    bool IsRunning() const {
++        return is_running();
++    }
 +    /// 0 = Inazuma Eleven 3, 1 = Inazuma Eleven GO Chrono Stones.
 +    int GameIndex() const;
 +    QString GameName() const;
@@ -2662,7 +2912,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +};diff -uN a/src/citra_qt/coop/coop.cpp b/src/citra_qt/coop/coop.cpp
 --- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,2349 @@
+@@ -0,0 +1,2645 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2726,6 +2976,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +#include <QUrl>
 +#include <optional>
 +#include "citra_qt/coop/coop.h"
++#include "citra_qt/coop/launcher.h"
 +#include "common/file_util.h"
 +#include "common/logging/log.h"
 +#include "core/cheats/cheats.h"
@@ -2736,6 +2987,12 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +#include "network/room.h"
 +#include "network/room_member.h"
 +#include "network/verify_user.h"
++
++// Room names are "<nickname>-1234": show the nickname only
++static QString DisplayRoomName(const QString& name) {
++    const int dash = name.lastIndexOf(QLatin1Char('-'));
++    return dash > 0 && name.size() - dash == 5 ? name.left(dash) : name;
++}
 +
 +namespace {
 +constexpr double HID_TICK_MS = 1000.0 / 234.0;
@@ -2799,6 +3056,33 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "coop.ini"),
 +        QSettings::IniFormat, this);
 +    nam = new QNetworkAccessManager(this);
++    Core::Netplay::Instance().SetAutoDelay(AutoDelay());
++    if (const QString test_chat = qEnvironmentVariable("IECOOP_TEST_CHAT"); !test_chat.isEmpty()) {
++        // Development: sends one chat message once connected
++        auto* chat_timer = new QTimer(this);
++        connect(chat_timer, &QTimer::timeout, this, [this, chat_timer, test_chat] {
++            if (CanChat() && is_running()) {
++                SendChat(test_chat);
++                chat_timer->stop();
++            }
++        });
++        chat_timer->start(3000);
++    }
++    if (auto member = Network::GetRoomMember().lock()) {
++        member->BindOnChatMessageRecieved([this](const Network::ChatEntry& entry) {
++            const QString who = QString::fromStdString(entry.nickname);
++            const QString text = QString::fromStdString(entry.message);
++            const std::string raw = entry.nickname;
++            QMetaObject::invokeMethod(
++                this,
++                [this, who, text, raw] {
++                    if (overlay && raw != versus_name) {
++                        overlay->AddChat(DisplayRoomName(who), text, false);
++                    }
++                },
++                Qt::QueuedConnection);
++        });
++    }
 +
 +    status_label = new QLabel();
 +    status_label->setVisible(false);
@@ -2834,7 +3118,13 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +
 +QMenu* CoopController::CreateMenu(QMenuBar* bar) {
 +    QMenu* menu = bar->addMenu(tr("Coop IE3"));
-+    QAction* change_game = menu->addAction(tr("Changer de jeu (IE3 / Chrono Stones)..."));
++    QAction* change_game = menu->addAction(tr("Retour au launcher (choix du jeu et du mode)"));
++    overlay = new CoopOverlay(this, window);
++    QAction* chat = menu->addAction(tr("Chat avec ton ami"));
++    chat->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_T));
++    chat->setShortcutContext(Qt::ApplicationShortcut);
++    window->addAction(chat);
++    connect(chat, &QAction::triggered, this, [this] { overlay->OpenChat(); });
 +    connect(change_game, &QAction::triggered, this, &CoopController::ShowLauncher);
 +    menu->addSeparator();
 +    QAction* host = menu->addAction(tr("Héberger une partie..."));
@@ -3687,6 +3977,12 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +}
 +
 +void CoopController::BeforeLoadROM() {
++    if (launcher && launcher->isVisible()) {
++        launcher->hide();
++    }
++    if (!window->isVisible()) {
++        window->show();
++    }
 +    if (versus_boot_pending) {
 +        versus_boot_pending = false;
 +        std::string dir;
@@ -3745,6 +4041,13 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +}
 +
 +void CoopController::OnGameShutdown() {
++    if (launcher_mode && launcher) {
++        QTimer::singleShot(600, this, [this] {
++            if (launcher_mode && launcher && !is_running()) {
++                launcher->Open();
++            }
++        });
++    }
 +    if (versus_storage) {
 +        // Back to the normal save
 +        FileUtil::UpdateUserPath(FileUtil::UserPath::SDMCDir, saved_sdmc);
@@ -3795,6 +4098,11 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +        }
 +        break;
 +    }
++    case Ev::Chat:
++        if (overlay) {
++            overlay->AddChat(QString::fromStdString(np.GetPeerName()), message, false);
++        }
++        break;
 +    case Ev::Disconnected:
 +        peer_left = true;
 +        info_text = message;
@@ -3936,6 +4244,7 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +    }
 +    std::random_device nick_rd;
 +    const std::string name = fmt::format("{}-{:04}", base, nick_rd() % 10000);
++    versus_name = name;
 +    if (host) {
 +        if (room->GetState() == Network::Room::State::Open) {
 +            room->Destroy();
@@ -4446,47 +4755,284 @@ diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 +}
 +
 +void CoopController::ShowLauncher() {
-+    QDialog dlg(window);
-+    dlg.setWindowTitle(tr("IE Coop : choisis ton jeu"));
-+    auto* layout = new QVBoxLayout(&dlg);
-+    auto* title = new QLabel(tr("À quel jeu voulez-vous jouer ?"), &dlg);
-+    QFont big = title->font();
-+    big.setPointSize(big.pointSize() + 4);
-+    title->setFont(big);
-+    layout->addWidget(title);
-+    int chosen = -1;
-+    for (int i = 0; i < static_cast<int>(std::size(GAMES)); ++i) {
-+        auto* b = new QPushButton(QString::fromLatin1(GAMES[i].name), &dlg);
-+        b->setMinimumHeight(56);
-+        b->setFont(big);
-+        if (i == GameIndex()) {
-+            b->setDefault(true);
-+        }
-+        connect(b, &QPushButton::clicked, &dlg, [&dlg, &chosen, i] {
-+            chosen = i;
-+            dlg.accept();
-+        });
-+        layout->addWidget(b);
-+    }
-+    layout->addWidget(new QLabel(
-+        tr("Tu peux changer plus tard : menu Coop IE3 > « Changer de jeu... »."), &dlg));
-+    if (dlg.exec() != QDialog::Accepted || chosen < 0) {
-+        return;
-+    }
-+    if (IsSessionActive() || VersusActive()) {
-+        ShowMessage(tr("Changer de jeu"), tr("Quitte d'abord la session en cours."), true);
-+        return;
-+    }
-+    SetGame(chosen);
-+    const QString rom = AskRom(window);
-+    if (rom.isEmpty()) {
-+        return;
-+    }
-+    rom_path = rom;
 +    if (is_running()) {
 +        stop_game();
 +    }
++    if (!launcher) {
++        launcher = new CoopLauncher(this, window);
++    }
++    launcher_mode = true;
++    launcher->Open();
++}
++
++QString CoopController::RomFor(int game) const {
++    return settings->value(QString::fromLatin1(GAMES[game].rom_key)).toString();
++}
++
++void CoopController::SetRomFor(int game, const QString& rom) {
++    settings->setValue(QString::fromLatin1(GAMES[game].rom_key), rom);
++}
++
++QString CoopController::Nickname() const {
++    const QString n = settings->value(QStringLiteral("nickname")).toString().trimmed();
++    return n.isEmpty() ? tr("Joueur") : n;
++}
++
++void CoopController::SetNickname(const QString& nick) {
++    if (!nick.trimmed().isEmpty()) {
++        settings->setValue(QStringLiteral("nickname"), nick.trimmed());
++    }
++}
++
++bool CoopController::StartTogether() const {
++    return settings->value(QStringLiteral("start_together"), false).toBool();
++}
++
++void CoopController::SetStartTogether(bool on) {
++    settings->setValue(QStringLiteral("start_together"), on);
++}
++
++bool CoopController::AutoDelay() const {
++    return settings->value(QStringLiteral("auto_delay"), true).toBool();
++}
++
++void CoopController::SetAutoDelay(bool on) {
++    settings->setValue(QStringLiteral("auto_delay"), on);
++    Core::Netplay::Instance().SetAutoDelay(on);
++}
++
++bool CoopController::LaunchSolo(QString& error) {
++    if (IsSessionActive() || VersusActive()) {
++        error = tr("Une session est en cours : quitte-la d'abord.");
++        return false;
++    }
++    const QString rom = AskRom(launcher ? static_cast<QWidget*>(launcher) : window);
++    if (rom.isEmpty()) {
++        error = tr("Choisis d'abord la ROM du jeu.");
++        return false;
++    }
++    rom_path = rom;
 +    boot_game(rom);
++    return true;
++}
++
++bool CoopController::LaunchHost(QString& code, QString& warning, QString& error) {
++    if (IsSessionActive() || VersusActive()) {
++        error = tr("Une session est déjà en cours.");
++        return false;
++    }
++    if (is_running()) {
++        stop_game();
++    }
++    const QString rom = AskRom(launcher ? static_cast<QWidget*>(launcher) : window);
++    if (rom.isEmpty()) {
++        error = tr("Choisis d'abord la ROM du jeu.");
++        return false;
++    }
++    const u16 port = static_cast<u16>(
++        settings->value(QStringLiteral("host_port"), Core::Netplay::DEFAULT_PORT).toInt());
++    Core::Netplay::Instance().SetAutoDelay(AutoDelay());
++    PublishCode(CodeKind::Coop, port, code, warning);
++    if (!StartHost(rom, Nickname(), port,
++                   settings->value(QStringLiteral("delay_ms"), DEFAULT_DELAY_MS).toInt(),
++                   StartTogether(), error)) {
++        StopListening();
++        return false;
++    }
++    Core::Netplay::Instance().SetPunchKeepAlive(true);
++    if (!code.isEmpty()) {
++        session_code = code;
++        info_text = tr("en attente de ton ami (code %1)").arg(code);
++        QGuiApplication::clipboard()->setText(code);
++    } else {
++        info_text = tr("en attente de ton ami (adresse IP : %1)").arg(LocalAddresses());
++    }
++    return true;
++}
++
++bool CoopController::LaunchJoin(const QString& raw, QString& error) {
++    if (IsSessionActive() || VersusActive()) {
++        error = tr("Une session est déjà en cours.");
++        return false;
++    }
++    if (is_running()) {
++        stop_game();
++    }
++    const QString rom = AskRom(launcher ? static_cast<QWidget*>(launcher) : window);
++    if (rom.isEmpty()) {
++        error = tr("Choisis d'abord la ROM du jeu.");
++        return false;
++    }
++    QString target = raw.trimmed();
++    u16 port = Core::Netplay::DEFAULT_PORT;
++    u16 local_port = 0;
++    if (LooksLikeCode(target) && !target.contains(QLatin1Char('.'))) {
++        if (!ResolveCode(target, CodeKind::Coop, target, port, local_port, error)) {
++            return false;
++        }
++    } else if (const int colon = target.lastIndexOf(QLatin1Char(':')); colon > 0) {
++        port = static_cast<u16>(target.mid(colon + 1).toUInt());
++        target = target.left(colon);
++    }
++    return StartJoin(rom, Nickname(), target, port, error, local_port);
++}
++
++bool CoopController::LaunchVersusHost(QString& code, QString& warning, QString& error) {
++    if (IsSessionActive() || VersusActive()) {
++        error = tr("Une session est déjà en cours.");
++        return false;
++    }
++    if (auto room = Network::GetRoom().lock();
++        room && room->GetState() == Network::Room::State::Open) {
++        room->Destroy();
++    }
++    PublishCode(CodeKind::Versus, VERSUS_PORT, code, warning);
++    if (!StartVersus(true, QString(), VERSUS_PORT, Nickname(), error)) {
++        StopListening();
++        return false;
++    }
++    if (!code.isEmpty()) {
++        QGuiApplication::clipboard()->setText(code);
++    }
++    if (!warning.isEmpty()) {
++        ShowMessage(tr("Match 1v1"), warning, true);
++    }
++    BootVersus();
++    return true;
++}
++
++bool CoopController::LaunchVersusJoin(const QString& raw, QString& error) {
++    if (IsSessionActive() || VersusActive()) {
++        error = tr("Une session est déjà en cours.");
++        return false;
++    }
++    QString target = raw.trimmed();
++    u16 port = VERSUS_PORT;
++    u16 local_port = 0;
++    if (LooksLikeCode(target) && !target.contains(QLatin1Char('.'))) {
++        if (!ResolveCode(target, CodeKind::Versus, target, port, local_port, error)) {
++            return false;
++        }
++    }
++    if (!StartVersus(false, target, port, Nickname(), error, local_port)) {
++        return false;
++    }
++    if (auto member = Network::GetRoomMember().lock(); !member || !member->IsConnected()) {
++        error = tr("Impossible de rejoindre le salon de ton ami (connexion refusée ou bloquée).");
++        OnVersusLeave();
++        return false;
++    }
++    BootVersus();
++    return true;
++}
++
++void CoopController::LeaveAll() {
++    StopListening();
++    OnLeave();
++    OnVersusLeave();
++}
++
++bool CoopController::HasSession() const {
++    return IsSessionActive() || VersusActive();
++}
++
++QString CoopController::WaitingText() const {
++    if (VersusActive()) {
++        std::size_t players = 0;
++        if (auto member = Network::GetRoomMember().lock(); member && member->IsConnected()) {
++            players = member->GetMemberInformation().size();
++        }
++        return players >= 2 ? tr("Salon 1v1 : vous êtes deux")
++                            : tr("Salon 1v1 ouvert : en attente de ton ami");
++    }
++    auto& np = Core::Netplay::Instance();
++    if (np.IsConnected()) {
++        return tr("Connecté à %1, lancement du jeu").arg(QString::fromStdString(np.GetPeerName()));
++    }
++    if (np.GetRole() == Core::Netplay::Role::Host) {
++        return tr("En attente de ton ami");
++    }
++    if (np.GetRole() == Core::Netplay::Role::Client) {
++        return tr("Connexion à ton ami");
++    }
++    return info_text;
++}
++
++namespace {
++QString DisplayName(const std::string& room_name) {
++    // Room names are "<nickname>-1234"
++    QString n = QString::fromStdString(room_name);
++    const int dash = n.lastIndexOf(QLatin1Char('-'));
++    if (dash > 0 && n.size() - dash == 5) {
++        n.truncate(dash);
++    }
++    return n;
++}
++} // namespace
++
++QString CoopController::HudText(int& quality) const {
++    quality = -1;
++    if (VersusActive()) {
++        auto member = Network::GetRoomMember().lock();
++        if (member && member->IsConnected()) {
++            for (const auto& m : member->GetMemberInformation()) {
++                if (m.nickname != versus_name) {
++                    return tr("Match 1v1 contre %1  ·  Ctrl+T : chat").arg(DisplayName(m.nickname));
++                }
++            }
++        }
++        return session_code.isEmpty() ? tr("Salon 1v1 : en attente de ton ami")
++                                      : tr("CODE DU SALON : %1  ·  en attente de ton ami")
++                                            .arg(session_code);
++    }
++    auto& np = Core::Netplay::Instance();
++    if (np.IsConnected()) {
++        const u32 ping = np.GetPingMs();
++        quality = ping < 80 ? 0 : ping < 160 ? 1 : 2;
++        QString mode;
++        if (np.GetMode() == Core::Netplay::Mode::Syncing) {
++            mode = tr("TÉLÉPORTATION...");
++        } else if (np.IsLockstepActive()) {
++            mode = tr("ENSEMBLE · délai %1 ms")
++                       .arg(static_cast<int>(std::lround(np.GetInputDelay() * HID_TICK_MS)));
++            if (np.HasDesynced()) {
++                mode += tr(" · DÉSYNCHRO : Ctrl+J");
++            }
++        } else {
++            mode = tr("CHACUN SA PARTIE");
++        }
++        return tr("%1  ·  %2 ms  ·  %3")
++            .arg(QString::fromStdString(np.GetPeerName()))
++            .arg(ping)
++            .arg(mode);
++    }
++    if (in_game && peer_left) {
++        quality = 2;
++        return tr("Ton ami s'est déconnecté : tu joues seul");
++    }
++    return {};
++}
++
++bool CoopController::CanChat() const {
++    if (Core::Netplay::Instance().IsConnected()) {
++        return true;
++    }
++    auto member = Network::GetRoomMember().lock();
++    return member && member->IsConnected();
++}
++
++void CoopController::SendChat(const QString& text) {
++    auto& np = Core::Netplay::Instance();
++    if (np.IsConnected()) {
++        np.SendChat(text.toStdString());
++    } else if (auto member = Network::GetRoomMember().lock(); member && member->IsConnected()) {
++        member->SendChatMessage(text.toStdString());
++    } else {
++        return;
++    }
++    if (overlay) {
++        overlay->AddChat(Nickname(), text, true);
++    }
 +}
 +
 +void CoopController::OnVersusPickPlayers() {
@@ -5515,4 +6061,1131 @@ diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 +    }
 +}
 +
-+} // namespace Network::P2P
++} // namespace Network::P2Pdiff -uN a/src/citra_qt/coop/launcher.h b/src/citra_qt/coop/launcher.h
+--- a/src/citra_qt/coop/launcher.h
++++ b/src/citra_qt/coop/launcher.h
+@@ -0,0 +1,147 @@
++// IE Coop: start screen (game choice, play alone / coop / 1v1 with a code) and in-game overlay
++// (friend's name, ping, chat).
++#pragma once
++
++#include <deque>
++#include <QAbstractButton>
++#include <QColor>
++#include <QPixmap>
++#include <QTimer>
++#include <QWidget>
++
++class CoopController;
++class QCheckBox;
++class QLabel;
++class QLineEdit;
++class QMainWindow;
++class QPushButton;
++class QStackedWidget;
++
++class CoopGameCard : public QAbstractButton {
++    Q_OBJECT
++public:
++    CoopGameCard(int game, QWidget* parent);
++    void SetInfo(const QString& title, const QString& subtitle, const QColor& color,
++                 const QPixmap& art, bool rom_ok);
++
++protected:
++    void paintEvent(QPaintEvent*) override;
++    void enterEvent(QEnterEvent*) override;
++    void leaveEvent(QEvent*) override;
++
++private:
++    QString title;
++    QString subtitle;
++    QColor color;
++    QPixmap art;
++    bool rom_ok = false;
++    bool hover = false;
++};
++
++class CoopTile : public QAbstractButton {
++    Q_OBJECT
++public:
++    CoopTile(const QString& title, const QString& subtitle, const QColor& color, QWidget* parent);
++
++protected:
++    void paintEvent(QPaintEvent*) override;
++    void enterEvent(QEnterEvent*) override;
++    void leaveEvent(QEvent*) override;
++
++private:
++    QString title;
++    QString subtitle;
++    QColor color;
++    bool hover = false;
++};
++
++class CoopLauncher : public QWidget {
++    Q_OBJECT
++public:
++    CoopLauncher(CoopController* coop, QMainWindow* main);
++    /// Shows the start screen (and hides the emulator window).
++    void Open();
++
++protected:
++    void paintEvent(QPaintEvent*) override;
++    void mousePressEvent(QMouseEvent*) override;
++    void mouseMoveEvent(QMouseEvent*) override;
++    void mouseReleaseEvent(QMouseEvent*) override;
++    void closeEvent(QCloseEvent*) override;
++
++private:
++    void BuildGamesPage();
++    void BuildHubPage();
++    void RefreshCards();
++    void OpenGame(int game);
++    void ShowSide(int index);
++    void AskCode(bool versus);
++    void Connect();
++    void HostCoop();
++    void HostVersus();
++    void ShowWaiting(const QString& code, const QString& warning, const QString& hint);
++    void Tick();
++    void Error(const QString& text);
++    QPixmap GameArt(int game, const QString& rom);
++
++    CoopController* coop;
++    QMainWindow* main;
++    QStackedWidget* pages = nullptr;
++    CoopGameCard* cards[2] = {};
++    QLabel* header_sub = nullptr;
++    QLabel* version_label = nullptr;
++    QLabel* hub_title = nullptr;
++    QLineEdit* nick = nullptr;
++    QStackedWidget* side = nullptr;
++    QCheckBox* together = nullptr;
++    QCheckBox* auto_delay = nullptr;
++    QLabel* code_title = nullptr;
++    QLineEdit* code_input = nullptr;
++    QLabel* code_error = nullptr;
++    QPushButton* connect_button = nullptr;
++    QLabel* wait_code = nullptr;
++    QLabel* wait_status = nullptr;
++    QLabel* wait_hint = nullptr;
++    QLabel* wait_warning = nullptr;
++    QLabel* session_label = nullptr;
++    bool join_versus = false;
++    QString current_code;
++    int dots = 0;
++    QTimer tick;
++    QPoint drag_offset;
++    bool dragging = false;
++    QPixmap art_cache[2];
++    QString art_rom[2];
++};
++
++class CoopOverlay : public QWidget {
++    Q_OBJECT
++public:
++    CoopOverlay(CoopController* coop, QMainWindow* main);
++    void OpenChat();
++    void AddChat(const QString& who, const QString& text, bool mine);
++
++protected:
++    void paintEvent(QPaintEvent*) override;
++    bool eventFilter(QObject* obj, QEvent* event) override;
++
++private:
++    void Reposition();
++    void Update();
++    void SetTyping(bool typing);
++
++    struct Line {
++        QString who;
++        QString text;
++        bool mine;
++        qint64 time;
++    };
++    CoopController* coop;
++    QMainWindow* main;
++    QLineEdit* input = nullptr;
++    std::deque<Line> lines;
++    QString hud;
++    int quality = -1;
++    bool typing = false;
++    QTimer timer;
++};diff -uN a/src/citra_qt/coop/launcher.cpp b/src/citra_qt/coop/launcher.cpp
+--- a/src/citra_qt/coop/launcher.cpp
++++ b/src/citra_qt/coop/launcher.cpp
+@@ -0,0 +1,974 @@
++// IE Coop: start screen and in-game overlay.
++#include <cstring>
++#include <QApplication>
++#include <QCheckBox>
++#include <QClipboard>
++#include <QCloseEvent>
++#include <QDateTime>
++#include <QDesktopServices>
++#include <QDir>
++#include <QFile>
++#include <QFileDialog>
++#include <QGridLayout>
++#include <QGuiApplication>
++#include <QHBoxLayout>
++#include <QKeyEvent>
++#include <QLabel>
++#include <QLineEdit>
++#include <QMainWindow>
++#include <QMessageBox>
++#include <QAction>
++#include <QMouseEvent>
++#include <QPainter>
++#include <QPainterPath>
++#include <QPushButton>
++#include <QStackedWidget>
++#include <QUrl>
++#include <QVBoxLayout>
++#include "citra_qt/coop/coop.h"
++#include "citra_qt/coop/launcher.h"
++#include "common/file_util.h"
++#include "core/loader/loader.h"
++#include "core/loader/smdh.h"
++
++namespace {
++const QColor BG_TOP(9, 14, 30);
++const QColor BG_BOTTOM(17, 27, 58);
++const QColor ACCENT_A(255, 176, 32);
++const QColor ACCENT_B(46, 196, 255);
++const QColor TEXT_DIM(150, 170, 210);
++
++QFont HeavyFont(int px, bool italic = true) {
++    QFont f(QStringLiteral("Segoe UI"));
++    f.setPixelSize(px);
++    f.setWeight(QFont::Black);
++    f.setItalic(italic);
++    return f;
++}
++
++QFont PlainFont(int px, int weight = QFont::Normal) {
++    QFont f(QStringLiteral("Segoe UI"));
++    f.setPixelSize(px);
++    f.setWeight(static_cast<QFont::Weight>(weight));
++    return f;
++}
++
++// Slanted panel shape: corners cut at top-left and bottom-right.
++QPainterPath CutPanel(const QRectF& r, qreal cut) {
++    QPainterPath p;
++    p.moveTo(r.left() + cut, r.top());
++    p.lineTo(r.right(), r.top());
++    p.lineTo(r.right(), r.bottom() - cut);
++    p.lineTo(r.right() - cut, r.bottom());
++    p.lineTo(r.left(), r.bottom());
++    p.lineTo(r.left(), r.top() + cut);
++    p.closeSubpath();
++    return p;
++}
++
++void PaintStripes(QPainter& p, const QRect& area, int alpha) {
++    p.save();
++    p.setClipRect(area);
++    p.setPen(Qt::NoPen);
++    p.setBrush(QColor(255, 255, 255, alpha));
++    for (int x = -area.height(); x < area.width() + area.height(); x += 46) {
++        QPolygonF band;
++        band << QPointF(area.left() + x, area.bottom()) << QPointF(area.left() + x + 18, area.bottom())
++             << QPointF(area.left() + x + 18 + area.height() * 0.45, area.top())
++             << QPointF(area.left() + x + area.height() * 0.45, area.top());
++        p.drawPolygon(band);
++    }
++    p.restore();
++}
++
++const char* BUTTON_STYLE =
++    "QPushButton { color: #dbe6ff; background: rgba(255,255,255,0.06);"
++    " border: 1px solid rgba(140,170,230,0.35); padding: 7px 14px; font: 600 12px 'Segoe UI'; }"
++    "QPushButton:hover { background: rgba(46,196,255,0.18); border-color: #2ec4ff; }"
++    "QPushButton:pressed { background: rgba(46,196,255,0.30); }";
++const char* BIG_BUTTON_STYLE =
++    "QPushButton { color: #0a1020; background: #ffb020; border: none; padding: 12px 22px;"
++    " font: italic 900 17px 'Segoe UI'; }"
++    "QPushButton:hover { background: #ffc85a; }"
++    "QPushButton:pressed { background: #e09400; }";
++const char* EDIT_STYLE =
++    "QLineEdit { color: white; background: rgba(0,0,0,0.35); border: 1px solid rgba(140,170,230,0.45);"
++    " padding: 8px 10px; font: 600 15px 'Segoe UI'; selection-background-color: #2ec4ff; }"
++    "QLineEdit:focus { border-color: #2ec4ff; }";
++const char* CHECK_STYLE =
++    "QCheckBox { color: #dbe6ff; font: 13px 'Segoe UI'; spacing: 8px; }"
++    "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #6d86c0;"
++    " background: rgba(0,0,0,0.3); }"
++    "QCheckBox::indicator:checked { background: #2ec4ff; border-color: #2ec4ff; }";
++
++QLabel* MakeLabel(const QString& text, const QFont& font, const QColor& color, QWidget* parent) {
++    auto* l = new QLabel(text, parent);
++    l->setFont(font);
++    QPalette pal = l->palette();
++    pal.setColor(QPalette::WindowText, color);
++    l->setPalette(pal);
++    l->setWordWrap(true);
++    return l;
++}
++} // namespace
++
++// ----------------------------------------------------------------------------------------------
++CoopGameCard::CoopGameCard(int, QWidget* parent) : QAbstractButton(parent) {
++    setCursor(Qt::PointingHandCursor);
++    setMinimumSize(460, 360);
++}
++
++void CoopGameCard::SetInfo(const QString& t, const QString& s, const QColor& c, const QPixmap& a,
++                           bool ok) {
++    title = t;
++    subtitle = s;
++    color = c;
++    art = a;
++    rom_ok = ok;
++    update();
++}
++
++void CoopGameCard::enterEvent(QEnterEvent*) {
++    hover = true;
++    update();
++}
++
++void CoopGameCard::leaveEvent(QEvent*) {
++    hover = false;
++    update();
++}
++
++void CoopGameCard::paintEvent(QPaintEvent*) {
++    QPainter p(this);
++    p.setRenderHint(QPainter::Antialiasing);
++    p.setRenderHint(QPainter::SmoothPixmapTransform);
++    const QRectF r = QRectF(rect()).adjusted(2, 2, -2, -2);
++    const QPainterPath shape = CutPanel(r, 22);
++    QLinearGradient g(r.topLeft(), r.bottomRight());
++    g.setColorAt(0, color.darker(hover ? 150 : 210));
++    g.setColorAt(1, QColor(10, 16, 34));
++    p.fillPath(shape, g);
++    p.save();
++    p.setClipPath(shape);
++    PaintStripes(p, rect(), 10);
++    if (!art.isNull()) {
++        // Big game icon on the right, fading into the card
++        const int size = static_cast<int>(r.height() * 0.82);
++        const QRect icon_rect(static_cast<int>(r.right()) - size - 10,
++                              static_cast<int>(r.top()) + 6, size, size);
++        p.setOpacity(hover ? 1.0 : 0.85);
++        p.drawPixmap(icon_rect, art);
++        p.setOpacity(1.0);
++    }
++    p.restore();
++    // Status badge
++    const QString badge = rom_ok ? tr("PRÊT À JOUER") : tr("CHOISIR LA ROM");
++    p.setFont(PlainFont(12, QFont::Bold));
++    const QRectF badge_rect(r.left() + 22, r.top() + 20, p.fontMetrics().horizontalAdvance(badge) + 34, 26);
++    p.fillPath(CutPanel(badge_rect, 8), rom_ok ? ACCENT_A : QColor(80, 96, 140));
++    p.setPen(rom_ok ? QColor(10, 16, 32) : Qt::white);
++    p.drawText(badge_rect, Qt::AlignCenter, badge);
++    // Title
++    p.setFont(HeavyFont(30));
++    p.setPen(QColor(0, 0, 0, 170));
++    p.drawText(QRectF(r.left() + 27, r.bottom() - 101, r.width() - 40, 44),
++               Qt::AlignLeft | Qt::AlignVCenter, title);
++    p.setPen(Qt::white);
++    p.drawText(QRectF(r.left() + 24, r.bottom() - 104, r.width() - 40, 44),
++               Qt::AlignLeft | Qt::AlignVCenter, title);
++    p.setPen(color.lighter(130));
++    p.setFont(HeavyFont(16));
++    p.drawText(QRectF(r.left() + 26, r.bottom() - 62, r.width() - 40, 28),
++               Qt::AlignLeft | Qt::AlignVCenter, subtitle);
++    // Border
++    QPen pen(hover ? color.lighter(140) : QColor(90, 110, 160, 160));
++    pen.setWidthF(hover ? 2.5 : 1.2);
++    p.setPen(pen);
++    p.setBrush(Qt::NoBrush);
++    p.drawPath(shape);
++    if (hover) {
++        p.fillRect(QRectF(r.left() + 22, r.top(), 120, 4), color.lighter(130));
++    }
++}
++
++// ----------------------------------------------------------------------------------------------
++CoopTile::CoopTile(const QString& t, const QString& s, const QColor& c, QWidget* parent)
++    : QAbstractButton(parent), title(t), subtitle(s), color(c) {
++    setCursor(Qt::PointingHandCursor);
++    setMinimumSize(240, 84);
++}
++
++void CoopTile::enterEvent(QEnterEvent*) {
++    hover = true;
++    update();
++}
++
++void CoopTile::leaveEvent(QEvent*) {
++    hover = false;
++    update();
++}
++
++void CoopTile::paintEvent(QPaintEvent*) {
++    QPainter p(this);
++    p.setRenderHint(QPainter::Antialiasing);
++    const QRectF r = QRectF(rect()).adjusted(1, 1, -1, -1);
++    const QPainterPath shape = CutPanel(r, 14);
++    QLinearGradient g(r.topLeft(), r.bottomRight());
++    g.setColorAt(0, hover ? color.darker(160) : QColor(24, 34, 66));
++    g.setColorAt(1, QColor(13, 20, 42));
++    p.fillPath(shape, g);
++    p.fillRect(QRectF(r.left(), r.top() + 14, 5, r.height() - 14), color);
++    p.setPen(Qt::white);
++    p.setFont(HeavyFont(18));
++    p.drawText(QRectF(r.left() + 20, r.top() + 12, r.width() - 30, 30), Qt::AlignLeft | Qt::AlignVCenter,
++               title);
++    p.setPen(hover ? QColor(230, 238, 255) : TEXT_DIM);
++    p.setFont(PlainFont(12, QFont::DemiBold));
++    p.drawText(QRectF(r.left() + 21, r.top() + 44, r.width() - 30, 26), Qt::AlignLeft | Qt::AlignVCenter,
++               subtitle);
++    QPen pen(hover ? color : QColor(80, 100, 150, 150));
++    pen.setWidthF(hover ? 2 : 1);
++    p.setPen(pen);
++    p.drawPath(shape);
++}
++
++// ----------------------------------------------------------------------------------------------
++CoopLauncher::CoopLauncher(CoopController* coop_, QMainWindow* main_)
++    : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint), coop(coop_), main(main_) {
++    setWindowTitle(tr("IE Coop"));
++    setWindowIcon(main->windowIcon());
++    setFixedSize(1120, 660);
++    setAttribute(Qt::WA_DeleteOnClose, false);
++
++    auto* root = new QVBoxLayout(this);
++    root->setContentsMargins(36, 22, 36, 18);
++    root->setSpacing(0);
++
++    // Header: title (painted) + window buttons
++    auto* header = new QHBoxLayout;
++    header->addStretch(1);
++    version_label = MakeLabel(QString(), PlainFont(11, QFont::Bold), TEXT_DIM, this);
++    version_label->setWordWrap(false);
++    header->addWidget(version_label, 0, Qt::AlignTop);
++    header->addSpacing(14);
++    auto* min_button = new QPushButton(QStringLiteral("—"), this);
++    auto* close_button = new QPushButton(QStringLiteral("✕"), this);
++    for (QPushButton* b : {min_button, close_button}) {
++        b->setFixedSize(36, 28);
++        b->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
++        b->setCursor(Qt::PointingHandCursor);
++        header->addWidget(b, 0, Qt::AlignTop);
++    }
++    close_button->setStyleSheet(QString::fromLatin1(BUTTON_STYLE) +
++                                QStringLiteral("QPushButton:hover{background:#d63a4a;border-color:#ff6b7a;}"));
++    connect(min_button, &QPushButton::clicked, this, &QWidget::showMinimized);
++    connect(close_button, &QPushButton::clicked, this, &QWidget::close);
++    root->addLayout(header);
++    root->addSpacing(64);
++
++    pages = new QStackedWidget(this);
++    root->addWidget(pages, 1);
++    BuildGamesPage();
++    BuildHubPage();
++
++    QFile version_file(QCoreApplication::applicationDirPath() + QStringLiteral("/version.txt"));
++    QString version = tr("version de développement");
++    if (version_file.open(QIODevice::ReadOnly)) {
++        version = QString::fromUtf8(version_file.readAll()).trimmed();
++    }
++    version_label->setText(tr("IE COOP %1  ·  À JOUR").arg(version.toUpper()));
++
++    connect(&tick, &QTimer::timeout, this, &CoopLauncher::Tick);
++    tick.start(400);
++
++    // Screenshots during development: IECOOP_TEST_PAGE=hub|code|wait
++    const QString test_page = qEnvironmentVariable("IECOOP_TEST_PAGE");
++    if (!test_page.isEmpty()) {
++        QTimer::singleShot(300, this, [this, test_page] {
++            OpenGame(0);
++            if (test_page == QStringLiteral("code")) {
++                AskCode(false);
++            } else if (test_page == QStringLiteral("wait")) {
++                ShowWaiting(QStringLiteral("K7M2QX"), QString(),
++                            tr("Ton ami clique sur « COOP · REJOINDRE » et tape ce code."));
++            }
++        });
++    }
++}
++
++void CoopLauncher::BuildGamesPage() {
++    auto* page = new QWidget(pages);
++    auto* layout = new QVBoxLayout(page);
++    layout->setContentsMargins(0, 18, 0, 0);
++    auto* row = new QHBoxLayout;
++    row->setSpacing(28);
++    for (int i = 0; i < 2; ++i) {
++        cards[i] = new CoopGameCard(i, page);
++        row->addWidget(cards[i]);
++        connect(cards[i], &QAbstractButton::clicked, this, [this, i] { OpenGame(i); });
++    }
++    layout->addLayout(row);
++    layout->addSpacing(22);
++    auto* hint = MakeLabel(
++        tr("Choisis ton jeu. Coop (toute l'histoire à deux), Match 1v1 (chacun son équipe, tous les "
++           "joueurs débloqués) et chat : tout se fait avec un simple code, rien à installer."),
++        PlainFont(13), TEXT_DIM, page);
++    layout->addWidget(hint);
++    layout->addStretch(1);
++    auto* bottom = new QHBoxLayout;
++    auto* advanced = new QPushButton(tr("Mode avancé (émulateur)"), page);
++    auto* help = new QPushButton(tr("Aide"), page);
++    for (QPushButton* b : {advanced, help}) {
++        b->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
++        b->setCursor(Qt::PointingHandCursor);
++    }
++    bottom->addWidget(help);
++    bottom->addStretch(1);
++    bottom->addWidget(advanced);
++    layout->addLayout(bottom);
++    connect(advanced, &QPushButton::clicked, this, [this] {
++        coop->SetLauncherMode(false);
++        hide();
++        main->show();
++        main->raise();
++    });
++    connect(help, &QPushButton::clicked, this, [] {
++        QDesktopServices::openUrl(QUrl::fromLocalFile(QCoreApplication::applicationDirPath() +
++                                                      QStringLiteral("/LISEZ-MOI.txt")));
++    });
++    pages->addWidget(page);
++}
++
++void CoopLauncher::BuildHubPage() {
++    auto* page = new QWidget(pages);
++    auto* layout = new QHBoxLayout(page);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(34);
++
++    // Left: name + big mode tiles
++    auto* left = new QVBoxLayout;
++    left->setSpacing(10);
++    hub_title = MakeLabel(QString(), HeavyFont(24), Qt::white, page);
++    hub_title->setWordWrap(false);
++    left->addWidget(hub_title);
++    auto* name_row = new QHBoxLayout;
++    name_row->addWidget(MakeLabel(tr("TON PSEUDO"), PlainFont(12, QFont::Bold), ACCENT_A, page));
++    nick = new QLineEdit(page);
++    nick->setMaxLength(20);
++    nick->setStyleSheet(QString::fromLatin1(EDIT_STYLE));
++    nick->setText(coop->Nickname());
++    connect(nick, &QLineEdit::editingFinished, this, [this] { coop->SetNickname(nick->text()); });
++    name_row->addWidget(nick, 1);
++    left->addLayout(name_row);
++    left->addSpacing(6);
++    auto* grid = new QGridLayout;
++    grid->setSpacing(14);
++    auto* solo = new CoopTile(tr("JOUER SEUL"), tr("Ta partie, sans connexion"), ACCENT_B, page);
++    auto* host = new CoopTile(tr("COOP · HÉBERGER"), tr("Tu reçois un code à donner"), ACCENT_A, page);
++    auto* join = new CoopTile(tr("COOP · REJOINDRE"), tr("Tape le code de ton ami"), ACCENT_A, page);
++    auto* vs_host = new CoopTile(tr("1v1 · CRÉER"), tr("Chacun son équipe, en ligne"),
++                                 QColor(255, 77, 109), page);
++    auto* vs_join = new CoopTile(tr("1v1 · REJOINDRE"), tr("Tape le code du salon"),
++                                 QColor(255, 77, 109), page);
++    auto* picks = new CoopTile(tr("MES JOUEURS 1v1"), tr("Choisis ton effectif"),
++                               QColor(143, 123, 255), page);
++    grid->addWidget(solo, 0, 0);
++    grid->addWidget(picks, 0, 1);
++    grid->addWidget(host, 1, 0);
++    grid->addWidget(join, 1, 1);
++    grid->addWidget(vs_host, 2, 0);
++    grid->addWidget(vs_join, 2, 1);
++    left->addLayout(grid);
++    left->addStretch(1);
++    auto* bottom = new QHBoxLayout;
++    auto* back = new QPushButton(tr("← Changer de jeu"), page);
++    auto* config = new QPushButton(tr("Touches / graphismes"), page);
++    auto* saves = new QPushButton(tr("Sauvegardes"), page);
++    auto* logs = new QPushButton(tr("Signaler un bug (logs)"), page);
++    for (QPushButton* b : {back, config, saves, logs}) {
++        b->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
++        b->setCursor(Qt::PointingHandCursor);
++        bottom->addWidget(b);
++    }
++    bottom->addStretch(1);
++    left->addLayout(bottom);
++    layout->addLayout(left, 11);
++
++    connect(solo, &QAbstractButton::clicked, this, [this] {
++        coop->SetNickname(nick->text());
++        QString error;
++        if (!coop->LaunchSolo(error)) {
++            Error(error);
++        }
++    });
++    connect(host, &QAbstractButton::clicked, this, &CoopLauncher::HostCoop);
++    connect(join, &QAbstractButton::clicked, this, [this] { AskCode(false); });
++    connect(vs_host, &QAbstractButton::clicked, this, &CoopLauncher::HostVersus);
++    connect(vs_join, &QAbstractButton::clicked, this, [this] { AskCode(true); });
++    connect(picks, &QAbstractButton::clicked, this, [this] { coop->PickPlayers(); });
++    connect(back, &QPushButton::clicked, this, [this] {
++        if (coop->HasSession()) {
++            coop->LeaveAll();
++        }
++        RefreshCards();
++        pages->setCurrentIndex(0);
++    });
++    connect(config, &QPushButton::clicked, this, [this] {
++        if (QAction* a = main->findChild<QAction*>(QStringLiteral("action_Configure"))) {
++            a->trigger();
++        }
++    });
++    connect(saves, &QPushButton::clicked, this, [] {
++        QDesktopServices::openUrl(QUrl::fromLocalFile(
++            QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir))));
++    });
++    connect(logs, &QPushButton::clicked, this, [] {
++        QDesktopServices::openUrl(QUrl::fromLocalFile(
++            QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::LogDir))));
++    });
++
++    // Right: options / code entry / waiting, in a slanted panel
++    side = new QStackedWidget(page);
++    side->setMinimumWidth(420);
++    layout->addWidget(side, 9);
++
++    // 0: options and tips
++    auto* info = new QWidget(side);
++    auto* il = new QVBoxLayout(info);
++    il->setContentsMargins(28, 24, 28, 24);
++    il->setSpacing(10);
++    il->addWidget(MakeLabel(tr("OPTIONS"), HeavyFont(18), ACCENT_A, info));
++    together = new QCheckBox(tr("Coop : commencer directement ensemble\n(sinon chacun sa partie, Ctrl+J pour se rejoindre)"), info);
++    together->setStyleSheet(QString::fromLatin1(CHECK_STYLE));
++    together->setChecked(coop->StartTogether());
++    connect(together, &QCheckBox::toggled, this, [this](bool on) { coop->SetStartTogether(on); });
++    il->addWidget(together);
++    auto_delay = new QCheckBox(tr("Délai des touches automatique selon le ping (conseillé)"), info);
++    auto_delay->setStyleSheet(QString::fromLatin1(CHECK_STYLE));
++    auto_delay->setChecked(coop->AutoDelay());
++    connect(auto_delay, &QCheckBox::toggled, this, [this](bool on) { coop->SetAutoDelay(on); });
++    il->addWidget(auto_delay);
++    il->addSpacing(12);
++    il->addWidget(MakeLabel(tr("EN JEU"), HeavyFont(18), ACCENT_B, info));
++    il->addWidget(MakeLabel(
++        tr("Ctrl+J : faire venir ton ami dans ta partie\n"
++           "Ctrl+K : chacun sa partie\n"
++           "Ctrl+T : écrire dans le chat\n"
++           "Ctrl+↑ / Ctrl+↓ : vitesse du jeu (pour vous deux)\n"
++           "En haut à droite : pseudo de ton ami et qualité de connexion."),
++        PlainFont(13), QColor(210, 222, 250), info));
++    il->addStretch(1);
++    il->addWidget(MakeLabel(tr("Au début d'une coop « ensemble », la sauvegarde la plus récente des "
++                               "deux est utilisée automatiquement (l'autre est copiée dans "
++                               "user\\coop_backup)."),
++                            PlainFont(12), TEXT_DIM, info));
++    side->addWidget(info);
++
++    // 1: code entry
++    auto* entry = new QWidget(side);
++    auto* el = new QVBoxLayout(entry);
++    el->setContentsMargins(28, 24, 28, 24);
++    el->setSpacing(12);
++    code_title = MakeLabel(QString(), HeavyFont(20), ACCENT_A, entry);
++    el->addWidget(code_title);
++    el->addWidget(MakeLabel(tr("Tape le code que ton ami a reçu (6 caractères)."), PlainFont(13),
++                            QColor(210, 222, 250), entry));
++    code_input = new QLineEdit(entry);
++    code_input->setStyleSheet(QString::fromLatin1(EDIT_STYLE) +
++                              QStringLiteral("QLineEdit{font: 900 34px 'Segoe UI'; padding: 10px;}"));
++    code_input->setAlignment(Qt::AlignCenter);
++    code_input->setMaxLength(40);
++    code_input->setPlaceholderText(QStringLiteral("K7M2QX"));
++    connect(code_input, &QLineEdit::textEdited, this, [this](const QString& s) {
++        if (!s.contains(QLatin1Char('.'))) {
++            const int pos = code_input->cursorPosition();
++            code_input->setText(s.toUpper());
++            code_input->setCursorPosition(pos);
++        }
++    });
++    el->addWidget(code_input);
++    code_error = MakeLabel(QString(), PlainFont(13, QFont::DemiBold), QColor(255, 120, 130), entry);
++    el->addWidget(code_error);
++    auto* entry_buttons = new QHBoxLayout;
++    connect_button = new QPushButton(tr("SE CONNECTER"), entry);
++    connect_button->setStyleSheet(QString::fromLatin1(BIG_BUTTON_STYLE));
++    connect_button->setCursor(Qt::PointingHandCursor);
++    auto* cancel_entry = new QPushButton(tr("Annuler"), entry);
++    cancel_entry->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
++    entry_buttons->addWidget(connect_button, 1);
++    entry_buttons->addWidget(cancel_entry);
++    el->addLayout(entry_buttons);
++    el->addStretch(1);
++    el->addWidget(MakeLabel(tr("Ça ne marche pas avec le code ? Tu peux aussi taper une adresse IP "
++                               "(Tailscale par exemple)."),
++                            PlainFont(12), TEXT_DIM, entry));
++    connect(connect_button, &QPushButton::clicked, this, &CoopLauncher::Connect);
++    connect(code_input, &QLineEdit::returnPressed, this, &CoopLauncher::Connect);
++    connect(cancel_entry, &QPushButton::clicked, this, [this] { ShowSide(0); });
++    side->addWidget(entry);
++
++    // 2: waiting with the code
++    auto* wait = new QWidget(side);
++    auto* wl = new QVBoxLayout(wait);
++    wl->setContentsMargins(28, 24, 28, 24);
++    wl->setSpacing(10);
++    wl->addWidget(MakeLabel(tr("CODE DE LA PARTIE"), HeavyFont(18), ACCENT_A, wait));
++    wait_code = MakeLabel(QString(), HeavyFont(56, false), Qt::white, wait);
++    wait_code->setAlignment(Qt::AlignCenter);
++    wait_code->setTextInteractionFlags(Qt::TextSelectableByMouse);
++    wl->addWidget(wait_code);
++    auto* copy = new QPushButton(tr("COPIER LE CODE"), wait);
++    copy->setStyleSheet(QString::fromLatin1(BIG_BUTTON_STYLE));
++    copy->setCursor(Qt::PointingHandCursor);
++    connect(copy, &QPushButton::clicked, this, [this] {
++        QGuiApplication::clipboard()->setText(current_code);
++        wait_status->setText(tr("Code copié ! Colle-le à ton ami (Discord, SMS...)."));
++    });
++    wl->addWidget(copy);
++    wait_status = MakeLabel(QString(), PlainFont(15, QFont::Bold), QColor(220, 230, 255), wait);
++    wl->addWidget(wait_status);
++    wait_hint = MakeLabel(QString(), PlainFont(13), QColor(200, 212, 240), wait);
++    wl->addWidget(wait_hint);
++    wait_warning = MakeLabel(QString(), PlainFont(12, QFont::DemiBold), QColor(255, 190, 90), wait);
++    wl->addWidget(wait_warning);
++    wl->addStretch(1);
++    auto* cancel_wait = new QPushButton(tr("Annuler"), wait);
++    cancel_wait->setStyleSheet(QString::fromLatin1(BUTTON_STYLE));
++    connect(cancel_wait, &QPushButton::clicked, this, [this] {
++        coop->LeaveAll();
++        ShowSide(0);
++    });
++    wl->addWidget(cancel_wait, 0, Qt::AlignRight);
++    side->addWidget(wait);
++
++    // 3: a session is still open (game stopped)
++    auto* sess = new QWidget(side);
++    auto* sl = new QVBoxLayout(sess);
++    sl->setContentsMargins(28, 24, 28, 24);
++    sl->addWidget(MakeLabel(tr("SESSION EN COURS"), HeavyFont(18), ACCENT_B, sess));
++    session_label = MakeLabel(QString(), PlainFont(14), QColor(220, 230, 255), sess);
++    sl->addWidget(session_label);
++    sl->addStretch(1);
++    auto* leave = new QPushButton(tr("QUITTER LA SESSION"), sess);
++    leave->setStyleSheet(QString::fromLatin1(BIG_BUTTON_STYLE));
++    connect(leave, &QPushButton::clicked, this, [this] {
++        coop->LeaveAll();
++        ShowSide(0);
++    });
++    sl->addWidget(leave);
++    side->addWidget(sess);
++
++    pages->addWidget(page);
++}
++
++void CoopLauncher::ShowSide(int index) {
++    side->setCurrentIndex(index);
++    update();
++}
++
++QPixmap CoopLauncher::GameArt(int game, const QString& rom) {
++    // A picture can be dropped in assets/ next to the exe; otherwise the ROM's own icon
++    static const char* ART[2] = {"ie3", "cs"};
++    for (const char* ext : {"png", "jpg"}) {
++        const QString path = QCoreApplication::applicationDirPath() +
++                             QStringLiteral("/assets/%1.%2").arg(QString::fromLatin1(ART[game]),
++                                                                 QString::fromLatin1(ext));
++        if (QFile::exists(path)) {
++            return QPixmap(path);
++        }
++    }
++    if (rom.isEmpty() || !QFile::exists(rom)) {
++        return {};
++    }
++    if (art_rom[game] == rom) {
++        return art_cache[game];
++    }
++    QPixmap result;
++    if (auto loader = Loader::GetLoader(rom.toStdString())) {
++        std::vector<u8> smdh_data;
++        if (loader->ReadIcon(smdh_data, false) == Loader::ResultStatus::Success &&
++            Loader::IsValidSMDH(smdh_data)) {
++            Loader::SMDH smdh;
++            std::memcpy(&smdh, smdh_data.data(), sizeof(Loader::SMDH));
++            std::vector<u16> icon = smdh.GetIcon(true);
++            QImage image(reinterpret_cast<const uchar*>(icon.data()), 48, 48,
++                         QImage::Format_RGB16);
++            // Soft round fade so the icon melts into the card
++            QImage big = image.convertToFormat(QImage::Format_ARGB32_Premultiplied)
++                             .scaled(96, 96, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
++                             .scaled(240, 240, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
++            QPainter mp(&big);
++            mp.setCompositionMode(QPainter::CompositionMode_DestinationIn);
++            QRadialGradient mask(QPointF(120, 120), 120);
++            mask.setColorAt(0.0, QColor(0, 0, 0, 255));
++            mask.setColorAt(0.62, QColor(0, 0, 0, 235));
++            mask.setColorAt(1.0, QColor(0, 0, 0, 0));
++            mp.fillRect(big.rect(), mask);
++            mp.end();
++            result = QPixmap::fromImage(big);
++        }
++    }
++    art_rom[game] = rom;
++    art_cache[game] = result;
++    return result;
++}
++
++void CoopLauncher::RefreshCards() {
++    static const char* TITLES[2] = {"INAZUMA ELEVEN 3", "INAZUMA ELEVEN GO"};
++    static const char* SUBS[2] = {"Les Ogres Attaquent !", "Chrono Stones · Thunderflash"};
++    const QColor colors[2] = {QColor(255, 140, 40), QColor(150, 110, 255)};
++    for (int i = 0; i < 2; ++i) {
++        const QString rom = coop->RomFor(i);
++        const bool ok = !rom.isEmpty() && QFile::exists(rom);
++        cards[i]->SetInfo(QString::fromLatin1(TITLES[i]), QString::fromUtf8(SUBS[i]), colors[i],
++                          GameArt(i, rom), ok);
++    }
++}
++
++void CoopLauncher::OpenGame(int game) {
++    QString rom = coop->RomFor(game);
++    if (rom.isEmpty() || !QFile::exists(rom)) {
++        rom = QFileDialog::getOpenFileName(
++            this, tr("Choisir la ROM (.3ds)"), QString(),
++            tr("ROM 3DS (*.3ds *.cci *.cxi *.3dsx *.app *.zcci *.zcxi);;Tous (*)"));
++        if (rom.isEmpty()) {
++            return;
++        }
++        coop->SetRomFor(game, rom);
++        RefreshCards();
++    }
++    coop->SetGame(game);
++    hub_title->setText(game == 0 ? tr("INAZUMA ELEVEN 3") : tr("INAZUMA ELEVEN GO · CHRONO STONES"));
++    ShowSide(coop->HasSession() ? 3 : 0);
++    pages->setCurrentIndex(1);
++    update();
++}
++
++void CoopLauncher::AskCode(bool versus) {
++    join_versus = versus;
++    code_title->setText(versus ? tr("REJOINDRE UN MATCH 1v1") : tr("REJOINDRE UNE COOP"));
++    code_error->clear();
++    code_input->clear();
++    ShowSide(1);
++    code_input->setFocus();
++}
++
++void CoopLauncher::Connect() {
++    const QString code = code_input->text().trimmed();
++    if (code.isEmpty()) {
++        code_error->setText(tr("Entre le code de ton ami."));
++        return;
++    }
++    coop->SetNickname(nick->text());
++    code_error->setText(tr("Connexion..."));
++    connect_button->setEnabled(false);
++    QString error;
++    const bool ok = join_versus ? coop->LaunchVersusJoin(code, error) : coop->LaunchJoin(code, error);
++    connect_button->setEnabled(true);
++    if (!ok) {
++        code_error->setText(error);
++        return;
++    }
++    code_error->setText(join_versus ? tr("Connecté ! Le jeu démarre...")
++                                    : tr("Connexion à ton ami... le jeu démarre dès qu'il répond."));
++}
++
++void CoopLauncher::HostCoop() {
++    coop->SetNickname(nick->text());
++    QString code, warning, error;
++    if (!coop->LaunchHost(code, warning, error)) {
++        Error(error);
++        return;
++    }
++    ShowWaiting(code, warning,
++                tr("Ton ami clique sur « COOP · REJOINDRE » et tape ce code. Le jeu démarre "
++                   "tout seul chez vous deux quand il arrive."));
++}
++
++void CoopLauncher::HostVersus() {
++    coop->SetNickname(nick->text());
++    QString code, warning, error;
++    if (!coop->LaunchVersusHost(code, warning, error)) {
++        Error(error);
++        return;
++    }
++    // The game starts right away; the code stays shown in the game (top right)
++}
++
++void CoopLauncher::ShowWaiting(const QString& code, const QString& warning, const QString& hint) {
++    current_code = code;
++    wait_code->setText(code.isEmpty() ? QStringLiteral("—") : code);
++    wait_status->setText(code.isEmpty() ? tr("Pas de code : ton ami doit utiliser ton adresse IP.")
++                                        : tr("Code copié ! En attente de ton ami"));
++    wait_hint->setText(hint);
++    wait_warning->setText(warning);
++    ShowSide(2);
++}
++
++void CoopLauncher::Error(const QString& text) {
++    if (side->currentIndex() == 1) {
++        code_error->setText(text);
++        return;
++    }
++    auto* box = new QMessageBox(QMessageBox::Warning, tr("IE Coop"), text, QMessageBox::Ok, this);
++    box->setAttribute(Qt::WA_DeleteOnClose);
++    box->show();
++}
++
++void CoopLauncher::Tick() {
++    if (!isVisible()) {
++        return;
++    }
++    if (side->currentIndex() == 2) {
++        if (!coop->HasSession() && qEnvironmentVariable("IECOOP_TEST_PAGE").isEmpty()) {
++            ShowSide(0);
++            return;
++        }
++        dots = (dots + 1) % 4;
++        if (!wait_status->text().startsWith(tr("Code copié ! Colle"))) {
++            wait_status->setText(coop->WaitingText() + QString(dots, QLatin1Char('.')));
++        }
++    } else if (side->currentIndex() == 3) {
++        if (!coop->HasSession()) {
++            ShowSide(0);
++        } else {
++            session_label->setText(coop->WaitingText());
++        }
++    }
++}
++
++void CoopLauncher::Open() {
++    RefreshCards();
++    nick->setText(coop->Nickname());
++    if (pages->currentIndex() == 1) {
++        ShowSide(coop->HasSession() ? 3 : 0);
++    }
++    main->hide();
++    show();
++    raise();
++    activateWindow();
++}
++
++void CoopLauncher::paintEvent(QPaintEvent*) {
++    QPainter p(this);
++    p.setRenderHint(QPainter::Antialiasing);
++    QLinearGradient bg(0, 0, width() * 0.3, height());
++    bg.setColorAt(0, BG_TOP);
++    bg.setColorAt(1, BG_BOTTOM);
++    p.fillRect(rect(), bg);
++    PaintStripes(p, rect(), 6);
++    // Header
++    p.setPen(QColor(0, 0, 0, 120));
++    p.setFont(HeavyFont(38));
++    p.drawText(QPoint(39, 63), tr("INAZUMA ELEVEN COOP"));
++    p.setPen(Qt::white);
++    p.drawText(QPoint(36, 60), tr("INAZUMA ELEVEN COOP"));
++    p.setFont(HeavyFont(14));
++    p.setPen(ACCENT_A);
++    p.drawText(QPoint(38, 86), pages && pages->currentIndex() == 1
++                                   ? tr("CHOISIS TON MODE DE JEU")
++                                   : tr("CHOISIS TON JEU"));
++    // Slanted accent line
++    QLinearGradient line(0, 0, width(), 0);
++    line.setColorAt(0, ACCENT_A);
++    line.setColorAt(1, ACCENT_B);
++    QPolygonF band;
++    band << QPointF(0, 104) << QPointF(width(), 96) << QPointF(width(), 99) << QPointF(0, 107);
++    p.setPen(Qt::NoPen);
++    p.setBrush(line);
++    p.drawPolygon(band);
++    // Right panel of the hub
++    if (pages && pages->currentIndex() == 1 && side) {
++        const QRect r(side->mapTo(this, QPoint(0, 0)), side->size());
++        const QPainterPath shape = CutPanel(QRectF(r), 20);
++        p.fillPath(shape, QColor(8, 13, 28, 200));
++        QPen pen(QColor(90, 120, 190, 150));
++        pen.setWidthF(1.2);
++        p.setPen(pen);
++        p.setBrush(Qt::NoBrush);
++        p.drawPath(shape);
++        p.fillRect(QRectF(r.left() + 20, r.top(), 140, 4), ACCENT_B);
++    }
++    // Window border
++    p.setPen(QColor(60, 80, 130));
++    p.setBrush(Qt::NoBrush);
++    p.drawRect(rect().adjusted(0, 0, -1, -1));
++}
++
++void CoopLauncher::mousePressEvent(QMouseEvent* e) {
++    if (e->button() == Qt::LeftButton && e->position().y() < 100) {
++        dragging = true;
++        drag_offset = e->globalPosition().toPoint() - frameGeometry().topLeft();
++    }
++}
++
++void CoopLauncher::mouseMoveEvent(QMouseEvent* e) {
++    if (dragging) {
++        move(e->globalPosition().toPoint() - drag_offset);
++    }
++}
++
++void CoopLauncher::mouseReleaseEvent(QMouseEvent*) {
++    dragging = false;
++}
++
++void CoopLauncher::closeEvent(QCloseEvent* e) {
++    // Closing the start screen quits the application (unless a game is shown)
++    if (!main->isVisible()) {
++        coop->LeaveAll();
++        main->close();
++    }
++    e->accept();
++}
++
++// ----------------------------------------------------------------------------------------------
++CoopOverlay::CoopOverlay(CoopController* coop_, QMainWindow* main_)
++    : QWidget(main_, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowTransparentForInput |
++                         Qt::NoDropShadowWindowHint),
++      coop(coop_), main(main_) {
++    setAttribute(Qt::WA_TranslucentBackground);
++    setAttribute(Qt::WA_ShowWithoutActivating);
++    input = new QLineEdit(this);
++    input->setMaxLength(300);
++    input->setPlaceholderText(tr("Message (Entrée : envoyer, Échap : fermer)"));
++    input->setStyleSheet(QStringLiteral(
++        "QLineEdit{color:white;background:rgba(6,10,24,0.88);border:1px solid #2ec4ff;"
++        "padding:6px 8px;font:600 14px 'Segoe UI';}"));
++    input->hide();
++    input->installEventFilter(this);
++    connect(input, &QLineEdit::returnPressed, this, [this] {
++        const QString text = input->text().trimmed();
++        input->clear();
++        if (!text.isEmpty()) {
++            coop->SendChat(text);
++        }
++        SetTyping(false);
++    });
++    main->installEventFilter(this);
++    connect(&timer, &QTimer::timeout, this, &CoopOverlay::Update);
++    timer.start(250);
++}
++
++void CoopOverlay::AddChat(const QString& who, const QString& text, bool mine) {
++    lines.push_back({who, text, mine, QDateTime::currentMSecsSinceEpoch()});
++    while (lines.size() > 8) {
++        lines.pop_front();
++    }
++    Update();
++}
++
++void CoopOverlay::OpenChat() {
++    if (!coop->CanChat()) {
++        return;
++    }
++    SetTyping(true);
++}
++
++void CoopOverlay::SetTyping(bool on) {
++    typing = on;
++    setWindowFlag(Qt::WindowTransparentForInput, !on);
++    Reposition();
++    input->setVisible(on);
++    show();
++    if (on) {
++        raise();
++        activateWindow();
++        input->setFocus();
++    } else {
++        main->activateWindow();
++    }
++    update();
++}
++
++bool CoopOverlay::eventFilter(QObject* obj, QEvent* event) {
++    if (obj == main && (event->type() == QEvent::Move || event->type() == QEvent::Resize ||
++                        event->type() == QEvent::WindowStateChange)) {
++        Reposition();
++    }
++    if (obj == input && event->type() == QEvent::KeyPress &&
++        static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
++        input->clear();
++        SetTyping(false);
++        return true;
++    }
++    return QWidget::eventFilter(obj, event);
++}
++
++void CoopOverlay::Reposition() {
++    QWidget* area = main->centralWidget() ? main->centralWidget() : main;
++    const QPoint top_left = area->mapToGlobal(QPoint(0, 0));
++    setGeometry(QRect(top_left, area->size()));
++    input->setGeometry(12, height() - 46, std::min(width() - 24, 520), 34);
++}
++
++void CoopOverlay::Update() {
++    const qint64 now = QDateTime::currentMSecsSinceEpoch();
++    while (!lines.empty() && now - lines.front().time > 12000) {
++        lines.pop_front();
++    }
++    hud = coop->HudText(quality);
++    const bool want = main->isVisible() && !main->isMinimized() && coop->IsRunning() &&
++                      (!hud.isEmpty() || !lines.empty() || typing);
++    if (want && !isVisible()) {
++        Reposition();
++        show();
++    } else if (!want && isVisible()) {
++        if (typing) {
++            SetTyping(false);
++        }
++        hide();
++    }
++    if (isVisible()) {
++        update();
++    }
++}
++
++void CoopOverlay::paintEvent(QPaintEvent*) {
++    QPainter p(this);
++    p.setRenderHint(QPainter::Antialiasing);
++    if (!hud.isEmpty()) {
++        p.setFont(PlainFont(13, QFont::Bold));
++        const int w = p.fontMetrics().horizontalAdvance(hud) + (quality >= 0 ? 44 : 28);
++        const QRectF r(width() - w - 12, 10, w, 30);
++        p.setPen(Qt::NoPen);
++        p.setBrush(QColor(6, 10, 24, 190));
++        p.drawRoundedRect(r, 6, 6);
++        qreal x = r.left() + 14;
++        if (quality >= 0) {
++            const QColor dot = quality == 0 ? QColor(60, 220, 120)
++                               : quality == 1 ? QColor(255, 190, 60)
++                                              : QColor(255, 80, 90);
++            p.setBrush(dot);
++            p.drawEllipse(QPointF(x + 5, r.center().y()), 5, 5);
++            x += 16;
++        }
++        p.setPen(Qt::white);
++        p.drawText(QRectF(x, r.top(), r.right() - x - 10, r.height()), Qt::AlignVCenter, hud);
++    }
++    // Chat lines, bottom left
++    const qint64 now = QDateTime::currentMSecsSinceEpoch();
++    p.setFont(PlainFont(14, QFont::DemiBold));
++    int y = height() - (typing ? 56 : 14);
++    for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
++        const qint64 age = now - it->time;
++        const qreal alpha = typing ? 1.0 : std::clamp(1.0 - (age - 9000) / 3000.0, 0.0, 1.0);
++        if (alpha <= 0) {
++            continue;
++        }
++        const QString who = it->who + QStringLiteral(" : ");
++        const int ww = p.fontMetrics().horizontalAdvance(who);
++        const QString text = p.fontMetrics().elidedText(it->text, Qt::ElideRight,
++                                                        std::max(80, std::min(width() - 60, 560) - ww));
++        const int tw = ww + p.fontMetrics().horizontalAdvance(text) + 16;
++        y -= 26;
++        p.setOpacity(alpha);
++        p.setPen(Qt::NoPen);
++        p.setBrush(QColor(6, 10, 24, 170));
++        p.drawRoundedRect(QRectF(12, y, tw, 24), 5, 5);
++        p.setPen(it->mine ? QColor(46, 196, 255) : QColor(255, 176, 32));
++        p.drawText(QRectF(20, y, ww, 24), Qt::AlignVCenter, who);
++        p.setPen(Qt::white);
++        p.drawText(QRectF(20 + ww, y, tw - ww, 24), Qt::AlignVCenter, text);
++    }
++    p.setOpacity(1.0);
++}
