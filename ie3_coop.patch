@@ -1,3 +1,15 @@
+diff -uN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -418,7 +418,7 @@
+         download_qt(6.10.3)
+     endif()
+ 
+-    find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia Concurrent)
++    find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia Concurrent Network)
+ 
+     if (UNIX AND NOT APPLE)
+         find_package(Qt6 REQUIRED COMPONENTS DBus)diff -uN a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
 @@ -481,6 +481,10 @@
@@ -19,7 +31,8 @@
 +target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib enet)
  target_link_libraries(citra_core PUBLIC dds-ktx PRIVATE cryptopp fmt lodepng open_source_archives)
  
- if (ENABLE_WEB_SERVICE)--- a/src/core/core.cpp
+ if (ENABLE_WEB_SERVICE)diff -uN a/src/core/core.cpp b/src/core/core.cpp
+--- a/src/core/core.cpp
 +++ b/src/core/core.cpp
 @@ -28,6 +28,7 @@
  #endif
@@ -42,7 +55,8 @@
 +
      if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
          !kernel->AreAsyncOperationsPending()) {
-         const u32 slot = save_state_slot;--- a/src/core/rpc/udp_server.cpp
+         const u32 slot = save_state_slot;diff -uN a/src/core/rpc/udp_server.cpp b/src/core/rpc/udp_server.cpp
+--- a/src/core/rpc/udp_server.cpp
 +++ b/src/core/rpc/udp_server.cpp
 @@ -9,14 +9,27 @@
  #include "core/rpc/packet.h"
@@ -72,7 +86,8 @@
 +        : socket(io_context, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), RpcPort())),
            new_request_callback(std::move(new_request_callback)) {
  
-         EnsureBufferSize<boost::asio::socket_base::send_buffer_size>(MAX_PACKET_SIZE * 2);--- a/src/core/hle/service/hid/hid.cpp
+         EnsureBufferSize<boost::asio::socket_base::send_buffer_size>(MAX_PACKET_SIZE * 2);diff -uN a/src/core/hle/service/hid/hid.cpp b/src/core/hle/service/hid/hid.cpp
+--- a/src/core/hle/service/hid/hid.cpp
 +++ b/src/core/hle/service/hid/hid.cpp
 @@ -5,6 +5,7 @@
  #include <algorithm>
@@ -213,7 +228,8 @@
 +
      system.Movie().HandleGyroscopeStatus(gyroscope_entry);
  
-     // Make up "raw" entry--- a/src/core/hle/service/ir/ir_rst.cpp
+     // Make up "raw" entrydiff -uN a/src/core/hle/service/ir/ir_rst.cpp b/src/core/hle/service/ir/ir_rst.cpp
+--- a/src/core/hle/service/ir/ir_rst.cpp
 +++ b/src/core/hle/service/ir/ir_rst.cpp
 @@ -14,6 +14,7 @@
  #include "core/hle/service/hid/hid.h"
@@ -236,7 +252,8 @@
 +
          system.Movie().HandleIrRst(state, c_stick_x, c_stick_y);
  
-         if (!raw_c_stick) {--- a/src/core/hle/service/cfg/cfg.cpp
+         if (!raw_c_stick) {diff -uN a/src/core/hle/service/cfg/cfg.cpp b/src/core/hle/service/cfg/cfg.cpp
+--- a/src/core/hle/service/cfg/cfg.cpp
 +++ b/src/core/hle/service/cfg/cfg.cpp
 @@ -18,6 +18,7 @@
  #include "common/string_util.h"
@@ -258,7 +275,8 @@
 +                              (coop_seed & 0x3FFFFFFFF) | (static_cast<u64>(coop_random) << 48));
 +    }
      CryptoPP::AutoSeededRandomPool rng;
-     const u32 random_number = rng.GenerateWord32(0, 0xFFFF);--- a/src/citra_qt/CMakeLists.txt
+     const u32 random_number = rng.GenerateWord32(0, 0xFFFF);diff -uN a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
+--- a/src/citra_qt/CMakeLists.txt
 +++ b/src/citra_qt/CMakeLists.txt
 @@ -146,6 +146,8 @@
      movie/movie_record_dialog.cpp
@@ -268,7 +286,17 @@
 +    coop/coop.h
      multiplayer/chat_room.cpp
      multiplayer/chat_room.h
-     multiplayer/chat_room.ui--- a/src/citra_qt/citra_qt.cpp
+     multiplayer/chat_room.ui
+@@ -303,7 +305,7 @@
+ 
+ target_link_libraries(citra_qt PRIVATE audio_core citra_common citra_core input_common network video_core)
+ target_link_libraries(citra_qt PUBLIC Boost::boost Qt6::Widgets)
+-target_link_libraries(citra_qt PRIVATE nihstro-headers Qt6::Multimedia Qt6::Concurrent)
++target_link_libraries(citra_qt PRIVATE nihstro-headers Qt6::Multimedia Qt6::Concurrent Qt6::Network)
+ target_link_libraries(citra_qt PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
+ 
+ if (MINGW)diff -uN a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+--- a/src/citra_qt/citra_qt.cpp
 +++ b/src/citra_qt/citra_qt.cpp
 @@ -47,6 +47,7 @@
  #include "citra_qt/camera/still_image_camera.h"
@@ -286,7 +314,7 @@
      std::optional<bool> fullscreen_override;
      for (int i = 1; i < args.size(); ++i) {
          // Preserves drag/drop functionality
-@@ -400,6 +402,66 @@
+@@ -400,6 +402,70 @@
              continue;
          }
  
@@ -314,6 +342,10 @@
 +        }
 +        if (args[i] == QStringLiteral("--coop-delay") && i + 1 < args.size()) {
 +            coop_auto.delay_ms = args[++i].toInt();
++            continue;
++        }
++        if (args[i] == QStringLiteral("--coop-code") && i + 1 < args.size()) {
++            coop_auto.code = args[++i];
 +            continue;
 +        }
 +        if (args[i] == QStringLiteral("--vs-roster") && i + 1 < args.size()) {
@@ -353,7 +385,7 @@
          // Launch game at path
          if (i == args.size() - 1 && !args[i].startsWith(QChar::fromLatin1('-'))) {
              game_path = args[i];
-@@ -468,6 +530,17 @@
+@@ -468,6 +534,17 @@
      ConnectMenuEvents();
      ConnectWidgetEvents();
  
@@ -371,7 +403,7 @@
      LOG_INFO(Frontend, "Azahar Version: {} | {}-{}", Common::g_build_fullname, Common::g_scm_branch,
               Common::g_scm_desc);
      std::string build_variant = Common::g_build_variant;
-@@ -555,8 +628,13 @@
+@@ -555,8 +632,13 @@
      physical_devices = GetVulkanPhysicalDevices();
  #endif
  
@@ -386,7 +418,7 @@
      }
  }
  
-@@ -1652,9 +1730,13 @@
+@@ -1652,9 +1734,13 @@
      game_list->SaveInterfaceLayout();
      config->Save();
  
@@ -400,7 +432,7 @@
          return;
      }
  
-@@ -1743,6 +1825,11 @@
+@@ -1743,6 +1829,11 @@
          return;
      }
  
@@ -412,7 +444,7 @@
      if (ui->action_Fullscreen->isChecked()) {
          HideFullscreen();
      }
-@@ -3100,6 +3187,14 @@
+@@ -3100,6 +3191,14 @@
          return;
      }
  
@@ -427,7 +459,7 @@
      QAction* action = qobject_cast<QAction*>(sender());
      ASSERT(action);
  
-@@ -3117,6 +3212,11 @@
+@@ -3117,6 +3216,11 @@
  }
  
  void GMainWindow::OnConfigure() {
@@ -438,7 +470,8 @@
 +    }
      game_list->SetDirectoryWatcherEnabled(false);
      Settings::SetConfiguringGlobal(true);
-     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,--- a/src/citra_qt/citra_qt.h
+     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,diff -uN a/src/citra_qt/citra_qt.h b/src/citra_qt/citra_qt.h
+--- a/src/citra_qt/citra_qt.h
 +++ b/src/citra_qt/citra_qt.h
 @@ -32,6 +32,7 @@
  #include <filesystem>
@@ -454,9 +487,110 @@
      MultiplayerState* multiplayer_state = nullptr;
 +    CoopController* coop = nullptr;
  
-     LedWidget* notification_led = nullptr;--- a/src/core/netplay.h
+     LedWidget* notification_led = nullptr;diff -uN a/src/network/CMakeLists.txt b/src/network/CMakeLists.txt
+--- a/src/network/CMakeLists.txt
++++ b/src/network/CMakeLists.txt
+@@ -8,6 +8,8 @@
+     network.h
+     packet.cpp
+     packet.h
++    p2p.cpp
++    p2p.h
+     precompiled_headers.h
+     room.cpp
+     room.hdiff -uN a/src/network/room.h b/src/network/room.h
+--- a/src/network/room.h
++++ b/src/network/room.h
+@@ -164,6 +164,10 @@
+      */
+     void Destroy();
+ 
++    /// IE3 Coop: NAT traversal towards a player joining with a code.
++    void AddPunchTargets(const std::vector<std::pair<std::string, u16>>& targets);
++    void SetPunchKeepAlive(bool enabled);
++
+ private:
+     class RoomImpl;
+     std::unique_ptr<RoomImpl> room_impl;diff -uN a/src/network/room.cpp b/src/network/room.cpp
+--- a/src/network/room.cpp
++++ b/src/network/room.cpp
+@@ -11,6 +11,7 @@
+ #include <thread>
+ #include "common/logging/log.h"
+ #include "enet/enet.h"
++#include "network/p2p.h"
+ #include "network/packet.h"
+ #include "network/room.h"
+ #include "network/verify_user.h"
+@@ -24,6 +25,7 @@
+     std::mt19937 random_gen; ///< Random number generator. Used for GenerateMacAddress
+ 
+     ENetHost* server = nullptr; ///< Network interface.
++    P2P::Puncher puncher;       ///< IE3 Coop: NAT traversal.
+ 
+     std::atomic<State> state{State::Closed}; ///< Current state of the room.
+     RoomInformation room_information;        ///< Information about this room.
+@@ -249,6 +251,7 @@
+ // RoomImpl
+ void Room::RoomImpl::ServerLoop() {
+     while (state != State::Closed) {
++        puncher.Tick(static_cast<std::uintptr_t>(server->socket));
+         ENetEvent event;
+         if (enet_host_service(server, &event, 16) > 0) {
+             switch (event.type) {
+@@ -1092,7 +1095,20 @@
+     room_impl->verify_UID = uid;
+ }
+ 
++void Room::AddPunchTargets(const std::vector<std::pair<std::string, u16>>& targets) {
++    std::vector<P2P::Addr> list;
++    for (const auto& [ip, port] : targets) {
++        list.push_back({ip, port});
++    }
++    room_impl->puncher.AddTargets(list);
++}
++
++void Room::SetPunchKeepAlive(bool enabled) {
++    room_impl->puncher.SetKeepAlive(enabled);
++}
++
+ void Room::Destroy() {
++    room_impl->puncher.Clear();
+     room_impl->state = State::Closed;
+     room_impl->room_thread->join();
+     room_impl->room_thread.reset();diff -uN a/src/network/room_member.cpp b/src/network/room_member.cpp
+--- a/src/network/room_member.cpp
++++ b/src/network/room_member.cpp
+@@ -15,7 +15,7 @@
+ 
+ namespace Network {
+ 
+-constexpr u32 ConnectionTimeoutMs = 5000;
++constexpr u32 ConnectionTimeoutMs = 10000;
+ 
+ class RoomMember::RoomMemberImpl {
+ public:
+@@ -549,8 +549,17 @@
+         room_member_impl->loop_thread.reset();
+     }
+ 
++    if (room_member_impl->client && client_port != 0) {
++        enet_host_destroy(room_member_impl->client);
++        room_member_impl->client = nullptr;
++    }
+     if (!room_member_impl->client) {
+-        room_member_impl->client = enet_host_create(nullptr, 1, NumChannels, 0, 0);
++        // IE3 Coop: a fixed local port lets the NAT mapping found by STUN be reused.
++        ENetAddress local{};
++        local.host = ENET_HOST_ANY;
++        local.port = client_port;
++        room_member_impl->client =
++            enet_host_create(client_port ? &local : nullptr, 1, NumChannels, 0, 0);
+         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
+     }diff -uN a/src/core/netplay.h b/src/core/netplay.h
+--- a/src/core/netplay.h
 +++ b/src/core/netplay.h
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,294 @@
 +// IE3 Coop: lockstep input netplay for Azahar.
 +// Both peers run the same title from the same save data and the same forced
 +// deterministic settings, and exchange their inputs for every HID pad update.
@@ -476,6 +610,7 @@
 +#include <thread>
 +#include <vector>
 +#include "common/common_types.h"
++#include "network/p2p.h"
 +
 +namespace Core {
 +
@@ -552,7 +687,15 @@
 +    bool Host(u16 port, const std::string& nickname, const RomInfo& rom, u32 input_delay,
 +              bool start_together, std::string& error);
 +    bool Join(const std::string& address, u16 port, const std::string& nickname,
-+              const RomInfo& rom, std::string& error);
++              const RomInfo& rom, std::string& error, u16 local_port = 0);
++    /// NAT traversal (join by code): addresses of the other player to open a path towards,
++    /// and keeping our own NAT mapping alive while we wait.
++    void AddPunchTargets(const std::vector<Network::P2P::Addr>& targets) {
++        puncher.AddTargets(targets);
++    }
++    void SetPunchKeepAlive(bool enabled) {
++        puncher.SetKeepAlive(enabled);
++    }
 +    /// Ends the session and the network connection.
 +    void Leave();
 +
@@ -697,6 +840,7 @@
 +    std::thread net_thread;
 +    void* enet_host = nullptr; // ENetHost*
 +    void* enet_peer = nullptr; // ENetPeer*
++    Network::P2P::Puncher puncher;
 +
 +    std::mutex callback_mutex;
 +    EventCallback callback;
@@ -740,9 +884,10 @@
 +    Saved* saved = nullptr;
 +};
 +
-+} // namespace Core--- a/src/core/netplay.cpp
++} // namespace Corediff -uN a/src/core/netplay.cpp b/src/core/netplay.cpp
+--- a/src/core/netplay.cpp
 +++ b/src/core/netplay.cpp
-@@ -0,0 +1,1600 @@
+@@ -0,0 +1,1607 @@
 +// IE3 Coop: lockstep input netplay for Azahar. See netplay.h.
 +
 +#include <algorithm>
@@ -1101,13 +1246,16 @@
 +}
 +
 +bool Netplay::Join(const std::string& address_str, u16 port, const std::string& nick,
-+                   const RomInfo& rom, std::string& error) {
++                   const RomInfo& rom, std::string& error, u16 local_port) {
 +    Leave();
 +    if (enet_initialize() != 0) {
 +        error = "Impossible d'initialiser le réseau (ENet).";
 +        return false;
 +    }
-+    ENetHost* host = enet_host_create(nullptr, 1, 1, 0, 0);
++    ENetAddress local{};
++    local.host = ENET_HOST_ANY;
++    local.port = local_port;
++    ENetHost* host = enet_host_create(local_port ? &local : nullptr, 1, 1, 0, 0);
 +    if (!host) {
 +        enet_deinitialize();
 +        error = "Impossible de créer la connexion.";
@@ -1153,6 +1301,7 @@
 +}
 +
 +void Netplay::Leave() {
++    puncher.Clear();
 +    if (role.load() == Role::None && !net_thread.joinable()) {
 +        return;
 +    }
@@ -1227,6 +1376,9 @@
 +            for (const auto& p : pending) {
 +                send_now(p);
 +            }
++        }
++        if (!connected) {
++            puncher.Tick(static_cast<std::uintptr_t>(host->socket));
 +        }
 +        enet_host_flush(host);
 +
@@ -2343,9 +2495,10 @@
 +}
 +
 +} // namespace Core
+diff -uN a/src/citra_qt/coop/coop.h b/src/citra_qt/coop/coop.h
 --- a/src/citra_qt/coop/coop.h
 +++ b/src/citra_qt/coop/coop.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,161 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#pragma once
@@ -2363,6 +2516,8 @@
 +class QMenuBar;
 +class QSettings;
 +class QAction;
++class QNetworkAccessManager;
++class QNetworkReply;
 +
 +namespace Core {
 +class System;
@@ -2386,6 +2541,7 @@
 +        bool versus_host = false;
 +        bool versus_join = false;
 +        QString roster; // --vs-roster id,id,... (tests)
++        QString code;   // --coop-code CODE: fixed code when hosting (tests)
 +    };
 +
 +    CoopController(QMainWindow* window, Core::System& system,
@@ -2431,13 +2587,35 @@
 +    bool StartHost(const QString& rom, const QString& nick, u16 port, int delay_ms,
 +                   bool together, QString& error);
 +    bool StartJoin(const QString& rom, const QString& nick, const QString& address, u16 port,
-+                   QString& error);
++                   QString& error, u16 local_port = 0);
 +    void ShowMessage(const QString& title, const QString& text, bool warning);
 +    static u32 DelayMsToTicks(int ms);
 +    static QString LocalAddresses();
 +    bool VersusActive() const;
 +    bool StartVersus(bool host, const QString& address, u16 port, const QString& nick,
-+                     QString& error);
++                     QString& error, u16 client_port = 0);
++
++    // Join with a code (no VPN): addresses are exchanged through a public relay of short
++    // encrypted messages (ntfy.sh), then both sides open their NAT with UDP packets.
++    enum class CodeKind { Coop, Versus };
++    QByteArray HttpSync(const QString& url, const QByteArray* body, QString& error,
++                        int timeout_ms = 8000);
++    bool PublishCode(CodeKind kind, u16 local_port, QString& code, QString& warning);
++    bool ResolveCode(const QString& code, CodeKind kind, QString& ip, u16& port,
++                     u16& local_port, QString& error);
++    void StartListening(const QString& code, CodeKind kind, const QString& since);
++    void OpenListenStream();
++    void StopListening();
++    void OnSignalData();
++    void WaitMs(int ms);
++    QNetworkAccessManager* nam = nullptr;
++    QNetworkReply* listen_reply = nullptr;
++    QString listen_code;
++    CodeKind listen_kind = CodeKind::Coop;
++    QString listen_since;
++    QByteArray listen_buffer;
++    std::set<QString> handled_answers;
++    QString session_code;
 +    bool WriteBoostCheats(bool enabled, QString& error);
 +    bool BoostEnabled() const;
 +    QString AskRom(QWidget* parent);
@@ -2481,9 +2659,10 @@
 +
 +    AutoOptions auto_options;
 +    QTimer quit_timer;
-+};--- a/src/citra_qt/coop/coop.cpp
++};diff -uN a/src/citra_qt/coop/coop.cpp b/src/citra_qt/coop/coop.cpp
+--- a/src/citra_qt/coop/coop.cpp
 +++ b/src/citra_qt/coop/coop.cpp
-@@ -0,0 +1,1883 @@
+@@ -0,0 +1,2349 @@
 +// IE3 Coop: Qt frontend for the lockstep netplay (Core::Netplay).
 +
 +#ifdef _WIN32
@@ -2534,6 +2713,18 @@
 +#include <QSettings>
 +#include <QSpinBox>
 +#include <QVBoxLayout>
++#include <QClipboard>
++#include <QCryptographicHash>
++#include <QEventLoop>
++#include <QGuiApplication>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QNetworkAccessManager>
++#include <QNetworkReply>
++#include <QNetworkRequest>
++#include <QUrl>
++#include <optional>
 +#include "citra_qt/coop/coop.h"
 +#include "common/file_util.h"
 +#include "common/logging/log.h"
@@ -2541,6 +2732,7 @@
 +#include "core/core.h"
 +#include "core/loader/loader.h"
 +#include "network/network.h"
++#include "network/p2p.h"
 +#include "network/room.h"
 +#include "network/room_member.h"
 +#include "network/verify_user.h"
@@ -2606,6 +2798,7 @@
 +    settings = new QSettings(
 +        QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "coop.ini"),
 +        QSettings::IniFormat, this);
++    nam = new QNetworkAccessManager(this);
 +
 +    status_label = new QLabel();
 +    status_label->setVisible(false);
@@ -2816,6 +3009,374 @@
 +    return true;
 +}
 +
++
++namespace {
++// Join by code: 6 characters, no 0/O/1/I/L to avoid confusion.
++constexpr char CODE_ALPHABET[] = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
++const QString SIGNAL_SERVER = QStringLiteral("https://ntfy.sh/");
++
++QString NewCode() {
++    std::random_device rd;
++    QString code;
++    for (int i = 0; i < 6; ++i) {
++        code += QChar::fromLatin1(CODE_ALPHABET[rd() % (sizeof(CODE_ALPHABET) - 1)]);
++    }
++    return code;
++}
++
++QString NormalizeCode(QString s) {
++    s = s.trimmed().toUpper();
++    s.remove(QLatin1Char(' '));
++    s.remove(QLatin1Char('-'));
++    return s;
++}
++
++bool LooksLikeCode(const QString& s) {
++    const QString c = NormalizeCode(s);
++    if (c.size() != 6) {
++        return false;
++    }
++    for (const QChar ch : c) {
++        if (!ch.isLetterOrNumber()) {
++            return false;
++        }
++    }
++    return true;
++}
++
++QString CodeTopic(const QString& code) {
++    const QByteArray h = QCryptographicHash::hash(
++        QStringLiteral("ie3coop/v1/%1").arg(code).toUtf8(), QCryptographicHash::Sha256);
++    return QStringLiteral("ie3coop-") + QString::fromLatin1(h.toHex().left(32));
++}
++
++QByteArray CodeKeyStream(const QString& code, const QByteArray& nonce, int len) {
++    const QByteArray key = QCryptographicHash::hash(
++        QStringLiteral("ie3coop-key/%1").arg(code).toUtf8(), QCryptographicHash::Sha256);
++    QByteArray out;
++    for (quint32 i = 0; out.size() < len; ++i) {
++        QByteArray block = QByteArray(key + nonce);
++        block.append(reinterpret_cast<const char*>(&i), sizeof(i));
++        out += QCryptographicHash::hash(block, QCryptographicHash::Sha256);
++    }
++    return out.left(len);
++}
++
++// The relay is public: messages are encrypted with a key derived from the code.
++QByteArray SealMessage(const QString& code, const QJsonObject& obj) {
++    const QByteArray plain = QJsonDocument(obj).toJson(QJsonDocument::Compact);
++    std::random_device rd;
++    QByteArray nonce(8, 0);
++    for (auto& c : nonce) {
++        c = static_cast<char>(rd());
++    }
++    QByteArray data = plain;
++    const QByteArray ks = CodeKeyStream(code, nonce, static_cast<int>(data.size()));
++    for (int i = 0; i < data.size(); ++i) {
++        data[i] = static_cast<char>(data[i] ^ ks[i]);
++    }
++    return QByteArray(nonce + data).toBase64();
++}
++
++std::optional<QJsonObject> OpenMessage(const QString& code, const QByteArray& b64) {
++    QByteArray raw = QByteArray::fromBase64(b64.trimmed());
++    if (raw.size() < 10) {
++        return std::nullopt;
++    }
++    const QByteArray nonce = raw.left(8);
++    QByteArray data = raw.mid(8);
++    const QByteArray ks = CodeKeyStream(code, nonce, static_cast<int>(data.size()));
++    for (int i = 0; i < data.size(); ++i) {
++        data[i] = static_cast<char>(data[i] ^ ks[i]);
++    }
++    const QJsonDocument doc = QJsonDocument::fromJson(data);
++    if (!doc.isObject() || doc.object().value(QStringLiteral("v")).toString() !=
++                               QStringLiteral("ie3coop1")) {
++        return std::nullopt;
++    }
++    return doc.object();
++}
++
++std::vector<Network::P2P::Addr> MessageAddrs(const QJsonObject& o) {
++    std::vector<Network::P2P::Addr> list;
++    if (auto a = Network::P2P::Addr::Parse(o.value(QStringLiteral("pub")).toString().toStdString())) {
++        list.push_back(*a);
++    }
++    for (const auto& v : o.value(QStringLiteral("loc")).toArray()) {
++        if (auto a = Network::P2P::Addr::Parse(v.toString().toStdString())) {
++            list.push_back(*a);
++        }
++    }
++    return list;
++}
++
++QJsonObject OwnAddresses(const char* type, u16 local_port, const std::optional<Network::P2P::Addr>& pub) {
++    QJsonObject o;
++    o[QStringLiteral("v")] = QStringLiteral("ie3coop1");
++    o[QStringLiteral("t")] = QString::fromLatin1(type);
++    if (pub) {
++        o[QStringLiteral("pub")] = QString::fromStdString(pub->ToString());
++    }
++    QJsonArray loc;
++    for (const auto& ip : Network::P2P::LocalIPv4s()) {
++        loc.append(QStringLiteral("%1:%2").arg(QString::fromStdString(ip)).arg(local_port));
++    }
++    o[QStringLiteral("loc")] = loc;
++    return o;
++}
++
++// Messages of a ntfy JSON stream / poll answer, oldest first.
++std::vector<std::pair<QString, QByteArray>> SignalMessages(const QByteArray& lines) {
++    std::vector<std::pair<QString, QByteArray>> out;
++    for (const QByteArray& line : lines.split('\n')) {
++        const QJsonDocument doc = QJsonDocument::fromJson(line);
++        if (!doc.isObject()) {
++            continue;
++        }
++        const QJsonObject o = doc.object();
++        if (o.value(QStringLiteral("event")).toString() == QStringLiteral("message")) {
++            out.emplace_back(o.value(QStringLiteral("id")).toString(),
++                             o.value(QStringLiteral("message")).toString().toUtf8());
++        }
++    }
++    return out;
++}
++} // namespace
++
++QByteArray CoopController::HttpSync(const QString& url, const QByteArray* body, QString& error,
++                                    int timeout_ms) {
++    QNetworkRequest request{QUrl(url)};
++    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("ie3-coop"));
++    if (body) {
++        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("text/plain"));
++    }
++    QNetworkReply* reply = body ? nam->post(request, *body) : nam->get(request);
++    QEventLoop loop;
++    QTimer timer;
++    timer.setSingleShot(true);
++    connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
++    connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
++    timer.start(timeout_ms);
++    QApplication::setOverrideCursor(Qt::WaitCursor);
++    loop.exec(QEventLoop::ExcludeUserInputEvents);
++    QApplication::restoreOverrideCursor();
++    QByteArray data;
++    if (!reply->isFinished()) {
++        reply->abort();
++        error = tr("pas de réponse (délai dépassé)");
++    } else if (reply->error() != QNetworkReply::NoError) {
++        error = reply->errorString();
++    } else {
++        data = reply->readAll();
++        if (data.isEmpty()) {
++            data = " ";
++        }
++    }
++    reply->deleteLater();
++    return data;
++}
++
++void CoopController::WaitMs(int ms) {
++    QEventLoop loop;
++    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
++    loop.exec(QEventLoop::ExcludeUserInputEvents);
++}
++
++bool CoopController::PublishCode(CodeKind kind, u16 local_port, QString& code, QString& warning) {
++    bool symmetric = false;
++    const auto pub = Network::P2P::StunQuery(local_port, &symmetric);
++    QJsonObject offer = OwnAddresses("offer", local_port, pub);
++    offer[QStringLiteral("k")] = kind == CodeKind::Versus ? QStringLiteral("vs")
++                                                           : QStringLiteral("coop");
++    offer[QStringLiteral("g")] = GameIndex();
++    if (code.isEmpty()) {
++        code = NewCode();
++    }
++    const QByteArray sealed = SealMessage(code, offer);
++    QString error;
++    const QByteArray resp = HttpSync(SIGNAL_SERVER + CodeTopic(code), &sealed, error);
++    if (resp.isEmpty()) {
++        warning = tr("Impossible de créer le code (serveur de codes injoignable : %1).\n"
++                     "Ton ami peut quand même se connecter avec ton adresse IP.")
++                      .arg(error);
++        code.clear();
++        return false;
++    }
++    const QString id =
++        QJsonDocument::fromJson(resp).object().value(QStringLiteral("id")).toString();
++    StartListening(code, kind, id);
++    if (!pub) {
++        warning = tr("Ton adresse Internet n'a pas pu être détectée : le code ne marchera "
++                     "probablement que sur le même réseau.");
++    } else if (symmetric) {
++        warning = tr("Ta connexion semble bloquer les connexions directes (NAT symétrique, "
++                     "fréquent en 4G/5G). Si ton ami n'arrive pas à se connecter, utilisez "
++                     "une box classique ou Tailscale.");
++    }
++    LOG_INFO(Network, "P2P: code {} published ({}, public {})", code.toStdString(),
++             kind == CodeKind::Versus ? "1v1" : "coop", pub ? pub->ToString() : "?");
++    return true;
++}
++
++bool CoopController::ResolveCode(const QString& raw_code, CodeKind kind, QString& ip, u16& port,
++                                 u16& local_port, QString& error) {
++    const QString code = NormalizeCode(raw_code);
++    QString net_error;
++    const QByteArray data = HttpSync(
++        SIGNAL_SERVER + CodeTopic(code) + QStringLiteral("/json?poll=1&since=12h"), nullptr,
++        net_error);
++    if (data.isEmpty()) {
++        error = tr("Serveur de codes injoignable (%1). Vérifie ta connexion Internet.")
++                    .arg(net_error);
++        return false;
++    }
++    std::optional<QJsonObject> offer;
++    for (const auto& [id, msg] : SignalMessages(data)) {
++        if (auto o = OpenMessage(code, msg);
++            o && o->value(QStringLiteral("t")).toString() == QStringLiteral("offer")) {
++            offer = o;
++        }
++    }
++    if (!offer) {
++        error = tr("Code %1 introuvable. Vérifie le code : ton ami doit d'abord héberger "
++                   "(et le code change à chaque fois).")
++                    .arg(code);
++        return false;
++    }
++    const bool is_vs = offer->value(QStringLiteral("k")).toString() == QStringLiteral("vs");
++    if (is_vs != (kind == CodeKind::Versus)) {
++        error = is_vs ? tr("Ce code est celui d'un Match 1v1 : utilise « Match 1v1 : rejoindre ».")
++                      : tr("Ce code est celui d'une partie Coop : utilise « Rejoindre une partie ».");
++        return false;
++    }
++    if (kind == CodeKind::Versus) {
++        const int g = offer->value(QStringLiteral("g")).toInt(GameIndex());
++        if (g != GameIndex()) {
++            SetGame(g);
++        }
++    }
++    local_port = Network::P2P::PickFreePort();
++    const auto me = Network::P2P::StunQuery(local_port);
++    const QByteArray sealed = SealMessage(code, OwnAddresses("answer", local_port, me));
++    if (HttpSync(SIGNAL_SERVER + CodeTopic(code), &sealed, net_error).isEmpty()) {
++        error = tr("Serveur de codes injoignable (%1).").arg(net_error);
++        return false;
++    }
++    // Same Internet address (same house / same PC): use the local network address instead.
++    std::optional<Network::P2P::Addr> target;
++    const auto pub = Network::P2P::Addr::Parse(
++        offer->value(QStringLiteral("pub")).toString().toStdString());
++    std::vector<Network::P2P::Addr> locs;
++    for (const auto& v : offer->value(QStringLiteral("loc")).toArray()) {
++        if (auto a = Network::P2P::Addr::Parse(v.toString().toStdString())) {
++            locs.push_back(*a);
++        }
++    }
++    if (!locs.empty() && (!pub || (me && me->ip == pub->ip))) {
++        target = locs.front();
++        for (const auto& own : Network::P2P::LocalIPv4s()) {
++            const std::string prefix = own.substr(0, own.rfind('.') + 1);
++            for (const auto& l : locs) {
++                if (l.ip.rfind(prefix, 0) == 0) {
++                    target = l;
++                }
++            }
++        }
++    } else if (pub) {
++        target = pub;
++    }
++    if (!target) {
++        error = tr("L'adresse de ton ami n'a pas pu être détectée.");
++        return false;
++    }
++    ip = QString::fromStdString(target->ip);
++    port = target->port;
++    LOG_INFO(Network, "P2P: code {} -> {} (local port {}, public {})", code.toStdString(),
++             target->ToString(), local_port, me ? me->ToString() : "?");
++    // Let the host open its side first.
++    WaitMs(1500);
++    return true;
++}
++
++void CoopController::StartListening(const QString& code, CodeKind kind, const QString& since) {
++    StopListening();
++    listen_code = code;
++    listen_kind = kind;
++    listen_since = since;
++    handled_answers.clear();
++    session_code = code;
++    OpenListenStream();
++}
++
++void CoopController::OpenListenStream() {
++    if (listen_code.isEmpty() || listen_reply) {
++        return;
++    }
++    QNetworkRequest request{QUrl(SIGNAL_SERVER + CodeTopic(listen_code) +
++                                 QStringLiteral("/json?since=") +
++                                 (listen_since.isEmpty() ? QStringLiteral("10m") : listen_since))};
++    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("ie3-coop"));
++    request.setTransferTimeout(0);
++    listen_buffer.clear();
++    QNetworkReply* reply = nam->get(request);
++    listen_reply = reply;
++    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
++        if (reply == listen_reply) {
++            OnSignalData();
++        }
++    });
++    connect(reply, &QNetworkReply::finished, this, [this, reply] {
++        reply->deleteLater();
++        if (reply != listen_reply) {
++            return;
++        }
++        listen_reply = nullptr;
++        if (!listen_code.isEmpty()) {
++            QTimer::singleShot(3000, this, [this] { OpenListenStream(); });
++        }
++    });
++}
++
++void CoopController::StopListening() {
++    listen_code.clear();
++    session_code.clear();
++    if (QNetworkReply* reply = listen_reply) {
++        listen_reply = nullptr;
++        reply->abort();
++    }
++}
++
++void CoopController::OnSignalData() {
++    listen_buffer += listen_reply->readAll();
++    const int last = listen_buffer.lastIndexOf('\n');
++    if (last < 0) {
++        return;
++    }
++    const QByteArray complete = listen_buffer.left(last + 1);
++    listen_buffer.remove(0, last + 1);
++    for (const auto& [id, msg] : SignalMessages(complete)) {
++        listen_since = id;
++        const auto o = OpenMessage(listen_code, msg);
++        if (!o || o->value(QStringLiteral("t")).toString() != QStringLiteral("answer") ||
++            handled_answers.count(id)) {
++            continue;
++        }
++        handled_answers.insert(id);
++        const auto targets = MessageAddrs(*o);
++        LOG_INFO(Network, "P2P: a player answered code {} ({} addresses)",
++                 listen_code.toStdString(), targets.size());
++        if (listen_kind == CodeKind::Coop) {
++            Core::Netplay::Instance().AddPunchTargets(targets);
++        } else if (auto room = Network::GetRoom().lock()) {
++            std::vector<std::pair<std::string, u16>> list;
++            for (const auto& a : targets) {
++                list.emplace_back(a.ip, a.port);
++            }
++            room->AddPunchTargets(list);
++        }
++    }
++}
++
 +bool CoopController::StartHost(const QString& rom, const QString& nick, u16 port, int delay_ms,
 +                               bool together, QString& error) {
 +    Core::Netplay::RomInfo info;
@@ -2836,14 +3397,14 @@
 +}
 +
 +bool CoopController::StartJoin(const QString& rom, const QString& nick, const QString& address,
-+                               u16 port, QString& error) {
++                               u16 port, QString& error, u16 local_port) {
 +    Core::Netplay::RomInfo info;
 +    if (!PrepareRom(rom, info, error)) {
 +        return false;
 +    }
 +    std::string err;
 +    if (!Core::Netplay::Instance().Join(address.trimmed().toStdString(), port,
-+                                        nick.toStdString(), info, err)) {
++                                        nick.toStdString(), info, err, local_port)) {
 +        error = QString::fromStdString(err);
 +        return false;
 +    }
@@ -2882,9 +3443,10 @@
 +    together->setChecked(settings->value(QStringLiteral("start_together"), false).toBool());
 +    form->addRow(QString(), together);
 +    auto* help = new QLabel(
-+        tr("Ton ami doit entrer une de ces adresses dans « Rejoindre » :\n%1\n\n"
-+           "Sur Internet, le plus simple est d'utiliser Tailscale (adresse en 100.x.x.x) des "
-+           "deux côtés. Sinon, ouvre le port UDP %2 sur ta box.\n"
++        tr("Après « Héberger », un CODE s'affiche : ton ami le tape dans « Rejoindre » "
++           "(rien à installer, pas de Tailscale).\n"
++           "Si le code ne marche pas, il peut aussi entrer une de tes adresses :\n%1 "
++           "(ou ton adresse Tailscale ; port UDP %2).\n"
 +           "Délai : augmente-le si le jeu saccade (connexion lointaine).\n\n"
 +           "En jeu : Ctrl+J = faire venir ton ami dans ta partie (vous jouez ensemble), "
 +           "Ctrl+K = mode libre (chacun sa partie).")
@@ -2916,13 +3478,30 @@
 +    settings->setValue(QStringLiteral("host_port"), port->value());
 +    settings->setValue(QStringLiteral("delay_ms"), delay->value());
 +    settings->setValue(QStringLiteral("start_together"), together->isChecked());
++    QString code;
++    QString warning;
++    PublishCode(CodeKind::Coop, static_cast<u16>(port->value()), code, warning);
 +    QString error;
 +    if (!StartHost(rom->text(), nick->text(), static_cast<u16>(port->value()), delay->value(),
 +                   together->isChecked(), error)) {
++        StopListening();
 +        ShowMessage(tr("Coop IE3"), error, true);
 +        return;
 +    }
++    Core::Netplay::Instance().SetPunchKeepAlive(true);
 +    stop_game();
++    if (!code.isEmpty()) {
++        info_text = tr("CODE %1 : en attente de ton ami").arg(code);
++        QGuiApplication::clipboard()->setText(code);
++        ShowMessage(tr("Coop IE3"),
++                    tr("Code de la partie :   %1\n\n(déjà copié : colle-le à ton ami)\n"
++                       "Ton ami : menu Coop > « Rejoindre une partie » > tape ce code.%2")
++                        .arg(code)
++                        .arg(warning.isEmpty() ? QString() : QStringLiteral("\n\n") + warning),
++                    !warning.isEmpty());
++    } else if (!warning.isEmpty()) {
++        ShowMessage(tr("Coop IE3"), warning, true);
++    }
 +}
 +
 +void CoopController::OnJoin() {
@@ -2939,14 +3518,14 @@
 +    rom_row->addWidget(rom);
 +    rom_row->addWidget(browse);
 +    auto* address = new QLineEdit(settings->value(QStringLiteral("join_address")).toString());
-+    address->setPlaceholderText(tr("ex : 100.101.102.103"));
++    address->setPlaceholderText(tr("ex : K7M2QX (ou une adresse IP)"));
 +    auto* port = new QSpinBox;
 +    port->setRange(1024, 65535);
 +    port->setValue(settings->value(QStringLiteral("join_port"), Core::Netplay::DEFAULT_PORT).toInt());
 +    form->addRow(tr("Ton pseudo :"), nick);
 +    form->addRow(tr("ROM du jeu :"), rom_row);
-+    form->addRow(tr("Adresse de l'hôte :"), address);
-+    form->addRow(tr("Port :"), port);
++    form->addRow(tr("Code de ton ami :"), address);
++    form->addRow(tr("Port (adresse IP seulement) :"), port);
 +    auto* help = new QLabel(
 +        tr("Si l'hôte commence « ensemble », ta sauvegarde de ce jeu est remplacée par la "
 +           "sienne ; en mode libre tu gardes la tienne. Quand ton ami te fait venir dans sa "
@@ -2977,12 +3556,20 @@
 +    settings->setValue(QStringLiteral("join_address"), address->text());
 +    settings->setValue(QStringLiteral("join_port"), port->value());
 +    if (address->text().trimmed().isEmpty()) {
-+        ShowMessage(tr("Coop IE3"), tr("Entre l'adresse IP de l'hôte."), true);
++        ShowMessage(tr("Coop IE3"), tr("Entre le code de ton ami."), true);
 +        return;
 +    }
 +    QString error;
-+    if (!StartJoin(rom->text(), nick->text(), address->text(), static_cast<u16>(port->value()),
-+                   error)) {
++    QString target = address->text();
++    u16 target_port = static_cast<u16>(port->value());
++    u16 local_port = 0;
++    if (LooksLikeCode(target) && !target.contains(QLatin1Char('.'))) {
++        if (!ResolveCode(target, CodeKind::Coop, target, target_port, local_port, error)) {
++            ShowMessage(tr("Coop IE3"), error, true);
++            return;
++        }
++    }
++    if (!StartJoin(rom->text(), nick->text(), target, target_port, error, local_port)) {
 +        ShowMessage(tr("Coop IE3"), error, true);
 +        return;
 +    }
@@ -2990,6 +3577,7 @@
 +}
 +
 +void CoopController::OnLeave() {
++    StopListening();
 +    if (in_game) {
 +        // Stopping the game ends the session and restores the settings
 +        stop_game();
@@ -3043,7 +3631,20 @@
 +    if (options.versus_host || options.versus_join) {
 +        QString err;
 +        const QString vnick = options.nickname.isEmpty() ? QStringLiteral("Joueur") : options.nickname;
-+        if (!StartVersus(options.versus_host, options.address, options.port, vnick, err)) {
++        QString target = options.address;
++        u16 target_port = options.port;
++        u16 local_port = 0;
++        if (options.versus_host && !options.code.isEmpty()) {
++            QString code = NormalizeCode(options.code);
++            QString warning;
++            PublishCode(CodeKind::Versus, options.port, code, warning);
++        } else if (options.versus_join && LooksLikeCode(target) &&
++                   !target.contains(QLatin1Char('.')) &&
++                   !ResolveCode(target, CodeKind::Versus, target, target_port, local_port, err)) {
++            LOG_ERROR(Network, "Versus auto start failed: {}", err.toStdString());
++            return;
++        }
++        if (!StartVersus(options.versus_host, target, target_port, vnick, err, local_port)) {
 +            LOG_ERROR(Network, "Versus auto start failed: {}", err.toStdString());
 +            return;
 +        }
@@ -3056,11 +3657,25 @@
 +                             ? (options.host ? QStringLiteral("Hote") : QStringLiteral("Invite"))
 +                             : options.nickname;
 +    Core::Netplay::Instance().SetTestInput(options.test_input);
-+    const bool ok = options.host ? StartHost(rom, nick, options.port,
-+                                             options.delay_ms > 0 ? options.delay_ms
-+                                                                  : DEFAULT_DELAY_MS,
-+                                             options.start_together, error)
-+                                 : StartJoin(rom, nick, options.address, options.port, error);
++    QString target = options.address;
++    u16 target_port = options.port;
++    u16 local_port = 0;
++    bool ok = true;
++    if (options.host && !options.code.isEmpty()) {
++        QString code = NormalizeCode(options.code);
++        QString warning;
++        PublishCode(CodeKind::Coop, options.port, code, warning);
++    } else if (!options.host && LooksLikeCode(target) && !target.contains(QLatin1Char('.'))) {
++        ok = ResolveCode(target, CodeKind::Coop, target, target_port, local_port, error);
++    }
++    ok = ok && (options.host ? StartHost(rom, nick, options.port,
++                                         options.delay_ms > 0 ? options.delay_ms
++                                                              : DEFAULT_DELAY_MS,
++                                         options.start_together, error)
++                             : StartJoin(rom, nick, target, target_port, error, local_port));
++    if (ok && options.host) {
++        Core::Netplay::Instance().SetPunchKeepAlive(true);
++    }
 +    if (!ok) {
 +        LOG_ERROR(Network, "Coop auto start failed: {}", error.toStdString());
 +        if (options.quit_after_seconds > 0) {
@@ -3289,7 +3904,7 @@
 +}
 +
 +bool CoopController::StartVersus(bool host, const QString& address, u16 port, const QString& nick,
-+                                 QString& error) {
++                                 QString& error, u16 client_port) {
 +    auto room = Network::GetRoom().lock();
 +    auto member = Network::GetRoomMember().lock();
 +    if (!room || !member) {
@@ -3337,7 +3952,11 @@
 +    const std::string console_hash = fmt::format("{:016x}{:016x}{:016x}{:016x}", gen(), gen(),
 +                                                 gen(), gen());
 +    const std::string target = host ? std::string("127.0.0.1") : address.trimmed().toStdString();
-+    member->Join(name, console_hash, target.c_str(), port, 0, Network::NoPreferredMac, "", "");
++    member->Join(name, console_hash, target.c_str(), port, host ? 0 : client_port,
++                 Network::NoPreferredMac, "", "");
++    if (host) {
++        room->SetPunchKeepAlive(true);
++    }
 +    LOG_INFO(Network, "Versus: {} room on {}:{}", host ? "hosting" : "joining", target, port);
 +    UpdateStatus();
 +    return true;
@@ -4211,20 +4830,37 @@
 +        return;
 +    }
 +    const QString nick = settings->value(QStringLiteral("nickname"), tr("Joueur 1")).toString();
++    if (auto room = Network::GetRoom().lock();
++        room && room->GetState() == Network::Room::State::Open) {
++        room->Destroy();
++    }
++    QString code;
++    QString warning;
++    PublishCode(CodeKind::Versus, VERSUS_PORT, code, warning);
 +    QString error;
 +    if (!StartVersus(true, QString(), VERSUS_PORT, nick, error)) {
++        StopListening();
 +        ShowMessage(tr("Match 1v1"), error, true);
 +        return;
 +    }
++    if (!code.isEmpty()) {
++        QGuiApplication::clipboard()->setText(code);
++    }
 +    ShowMessage(tr("Match 1v1"),
-+                tr("Salon créé. Ton ami choisit « Match 1v1 : rejoindre » avec une de ces "
-+                   "adresses :\n%1\n(port UDP %2)\n\nLe jeu redémarre avec la sauvegarde spéciale 1v1 (ta vraie "
-+                   "sauvegarde n'est pas touchée). Ensuite, chacun : écran titre > Connect > la "
-+                   "sauvegarde > Match > Organise team (choisis tes joueurs) > puis l'un fait Host, "
-+                   "l'autre Join.")
-+                    .arg(LocalAddresses())
-+                    .arg(VERSUS_PORT),
-+                false);
++                (code.isEmpty()
++                     ? QString()
++                     : tr("CODE DU SALON :   %1\n(déjà copié : colle-le à ton ami)\n"
++                          "Ton ami : menu > « Match 1v1 : rejoindre » > tape ce code.\n\n")
++                           .arg(code)) +
++                    (warning.isEmpty() ? QString() : warning + QStringLiteral("\n\n")) +
++                    tr("Sans code, ton ami peut aussi entrer une de ces adresses : %1 "
++                       "(port UDP %2).\n\nLe jeu redémarre avec la sauvegarde spéciale 1v1 (ta "
++                       "vraie sauvegarde n'est pas touchée). Ensuite, chacun : écran titre > "
++                       "Connect > la sauvegarde > Match > Organise team (choisis tes joueurs) > "
++                       "puis l'un fait Host, l'autre Join.")
++                        .arg(LocalAddresses())
++                        .arg(VERSUS_PORT),
++                !warning.isEmpty());
 +    BootVersus();
 +}
 +
@@ -4234,15 +4870,23 @@
 +    }
 +    bool ok = false;
 +    const QString address = QInputDialog::getText(
-+        window, tr("Match 1v1"), tr("Adresse de ton ami (ex : 100.x.x.x) :"), QLineEdit::Normal,
-+        settings->value(QStringLiteral("join_address")).toString(), &ok);
++        window, tr("Match 1v1"), tr("Code du salon de ton ami (ex : K7M2QX) :"),
++        QLineEdit::Normal, QString(), &ok);
 +    if (!ok || address.trimmed().isEmpty()) {
 +        return;
 +    }
-+    settings->setValue(QStringLiteral("join_address"), address.trimmed());
 +    const QString nick = settings->value(QStringLiteral("nickname"), tr("Joueur 2")).toString();
 +    QString error;
-+    if (!StartVersus(false, address, VERSUS_PORT, nick, error)) {
++    QString target = address.trimmed();
++    u16 target_port = VERSUS_PORT;
++    u16 local_port = 0;
++    if (LooksLikeCode(target) && !target.contains(QLatin1Char('.'))) {
++        if (!ResolveCode(target, CodeKind::Versus, target, target_port, local_port, error)) {
++            ShowMessage(tr("Match 1v1"), error, true);
++            return;
++        }
++    }
++    if (!StartVersus(false, target, target_port, nick, error, local_port)) {
 +        ShowMessage(tr("Match 1v1"), error, true);
 +        return;
 +    }
@@ -4250,6 +4894,7 @@
 +}
 +
 +void CoopController::OnVersusLeave() {
++    StopListening();
 +    if (versus_storage) {
 +        stop_game();
 +    }
@@ -4367,6 +5012,7 @@
 +    box->setModal(false);
 +    box->show();
 +}
+diff -uN a/src/core/ie3_two_touch.h b/src/core/ie3_two_touch.h
 --- a/src/core/ie3_two_touch.h
 +++ b/src/core/ie3_two_touch.h
 @@ -0,0 +1,14 @@
@@ -4383,7 +5029,8 @@
 +/// When disabled, the game uses its normal single touch path.
 +void Update(System& system, bool enabled, const NetplayInput* p1, const NetplayInput* p2);
 +} // namespace IE3TwoTouch
-+} // namespace Core--- a/src/core/ie3_two_touch.cpp
++} // namespace Corediff -uN a/src/core/ie3_two_touch.cpp b/src/core/ie3_two_touch.cpp
+--- a/src/core/ie3_two_touch.cpp
 +++ b/src/core/ie3_two_touch.cpp
 @@ -0,0 +1,108 @@
 +// IE3 Coop: two simultaneous touch points in Inazuma Eleven 3 matches.
@@ -4493,4 +5140,379 @@
 +    WriteTouch(mem, *process, DATA + 0x0C, p2);
 +}
 +
-+} // namespace Core::IE3TwoTouch
++} // namespace Core::IE3TwoTouchdiff -uN a/src/network/p2p.h b/src/network/p2p.h
+--- a/src/network/p2p.h
++++ b/src/network/p2p.h
+@@ -0,0 +1,56 @@
++// IE3 Coop: NAT traversal helpers (STUN + UDP hole punching) so two players can connect with a
++// short code instead of a VPN or port forwarding.
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++#include "common/common_types.h"
++
++namespace Network::P2P {
++
++struct Addr {
++    std::string ip;
++    u16 port = 0;
++    std::string ToString() const;
++    static std::optional<Addr> Parse(const std::string& s);
++};
++
++/// Public address of a UDP socket bound to local_port, asked to public STUN servers from a
++/// temporary socket (closed before returning, so the port can be bound again right after).
++/// symmetric is set when two servers saw different ports (punching will likely fail).
++std::optional<Addr> StunQuery(u16 local_port, bool* symmetric = nullptr);
++
++/// A free UDP port picked by the OS (49152..65535 range usually).
++u16 PickFreePort();
++
++/// IPv4 addresses of this machine's network interfaces (no loopback).
++std::vector<std::string> LocalIPv4s();
++
++/// Sends tiny UDP packets from an ENet socket to the other player's addresses, so both NATs
++/// open a path; also keeps our own NAT mapping alive while waiting. Thread-safe.
++class Puncher {
++public:
++    void AddTargets(const std::vector<Addr>& targets, int duration_ms = 40000);
++    void SetKeepAlive(bool enabled);
++    void Clear();
++    /// Call often from the thread that owns the socket (ENetSocket passed as uintptr_t).
++    void Tick(std::uintptr_t socket);
++
++private:
++    struct Target {
++        u32 host; // network order
++        u16 port;
++        std::chrono::steady_clock::time_point until;
++    };
++    std::mutex mutex;
++    std::vector<Target> targets;
++    bool keep_alive = false;
++    std::chrono::steady_clock::time_point last_punch{};
++    std::chrono::steady_clock::time_point last_keep_alive{};
++};
++
++} // namespace Network::P2Pdiff -uN a/src/network/p2p.cpp b/src/network/p2p.cpp
+--- a/src/network/p2p.cpp
++++ b/src/network/p2p.cpp
+@@ -0,0 +1,313 @@
++// IE3 Coop: NAT traversal helpers (STUN + UDP hole punching).
++#ifdef _WIN32
++#include <winsock2.h>
++#include <iphlpapi.h>
++#include <ws2tcpip.h>
++#pragma comment(lib, "iphlpapi.lib")
++#endif
++#include <algorithm>
++#include <cstring>
++#include <random>
++#include <fmt/format.h>
++#include "common/logging/log.h"
++#include "enet/enet.h"
++#include "network/p2p.h"
++
++namespace Network::P2P {
++
++namespace {
++constexpr const char* STUN_SERVERS[][2] = {
++    {"stun.l.google.com", "19302"},
++    {"stun1.l.google.com", "19302"},
++    {"stun.cloudflare.com", "3478"},
++};
++constexpr u32 STUN_COOKIE = 0x2112A442;
++
++std::string IpToString(u32 host_net) {
++    const u8* b = reinterpret_cast<const u8*>(&host_net);
++    return fmt::format("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
++}
++
++bool Resolve(const char* name, u16 port, ENetAddress& out) {
++    out = {};
++    if (enet_address_set_host(&out, name) != 0) {
++        return false;
++    }
++    out.port = port;
++    return true;
++}
++
++// Sends a binding request and waits for the answer; fills ip/port on success.
++bool StunOnce(ENetSocket sock, const ENetAddress& server, Addr& out, u32 timeout_ms) {
++    u8 req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
++    std::random_device rd;
++    for (int i = 8; i < 20; ++i) {
++        req[i] = static_cast<u8>(rd());
++    }
++    ENetBuffer buf{};
++    buf.data = req;
++    buf.dataLength = sizeof(req);
++    if (enet_socket_send(sock, &server, &buf, 1) < 0) {
++        return false;
++    }
++    const auto start = std::chrono::steady_clock::now();
++    while (true) {
++        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
++                               std::chrono::steady_clock::now() - start)
++                               .count();
++        if (spent >= timeout_ms) {
++            return false;
++        }
++        enet_uint32 cond = ENET_SOCKET_WAIT_RECEIVE;
++        if (enet_socket_wait(sock, &cond, static_cast<enet_uint32>(timeout_ms - spent)) != 0 ||
++            !(cond & ENET_SOCKET_WAIT_RECEIVE)) {
++            continue;
++        }
++        u8 resp[512];
++        ENetBuffer rbuf{};
++        rbuf.data = resp;
++        rbuf.dataLength = sizeof(resp);
++        ENetAddress from{};
++        const int n = enet_socket_receive(sock, &from, &rbuf, 1);
++        if (n < 20 || resp[0] != 0x01 || resp[1] != 0x01 ||
++            std::memcmp(resp + 8, req + 8, 12) != 0) {
++            continue;
++        }
++        const int len = std::min(n - 20, (resp[2] << 8) | resp[3]);
++        int pos = 20;
++        while (pos + 4 <= 20 + len) {
++            const int type = (resp[pos] << 8) | resp[pos + 1];
++            const int alen = (resp[pos + 2] << 8) | resp[pos + 3];
++            const u8* v = resp + pos + 4;
++            if (pos + 4 + alen > n) {
++                break;
++            }
++            if ((type == 0x0020 || type == 0x0001) && alen >= 8 && v[1] == 0x01) {
++                u16 port = static_cast<u16>((v[2] << 8) | v[3]);
++                u8 ip[4] = {v[4], v[5], v[6], v[7]};
++                if (type == 0x0020) {
++                    port ^= static_cast<u16>(STUN_COOKIE >> 16);
++                    ip[0] ^= 0x21;
++                    ip[1] ^= 0x12;
++                    ip[2] ^= 0xA4;
++                    ip[3] ^= 0x42;
++                }
++                out.ip = fmt::format("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
++                out.port = port;
++                if (type == 0x0020) {
++                    return true;
++                }
++            }
++            pos += 4 + ((alen + 3) & ~3);
++        }
++        if (out.port != 0) {
++            return true;
++        }
++    }
++}
++} // namespace
++
++std::string Addr::ToString() const {
++    return fmt::format("{}:{}", ip, port);
++}
++
++std::optional<Addr> Addr::Parse(const std::string& s) {
++    const auto colon = s.rfind(':');
++    if (colon == std::string::npos || colon == 0) {
++        return std::nullopt;
++    }
++    Addr a;
++    a.ip = s.substr(0, colon);
++    try {
++        const int p = std::stoi(s.substr(colon + 1));
++        if (p <= 0 || p > 65535) {
++            return std::nullopt;
++        }
++        a.port = static_cast<u16>(p);
++    } catch (...) {
++        return std::nullopt;
++    }
++    return a;
++}
++
++std::optional<Addr> StunQuery(u16 local_port, bool* symmetric) {
++    if (symmetric) {
++        *symmetric = false;
++    }
++    if (enet_initialize() != 0) {
++        return std::nullopt;
++    }
++    ENetSocket sock = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
++    if (sock == ENET_SOCKET_NULL) {
++        enet_deinitialize();
++        return std::nullopt;
++    }
++    ENetAddress bind{};
++    bind.host = ENET_HOST_ANY;
++    bind.port = local_port;
++    std::optional<Addr> result;
++    if (enet_socket_bind(sock, &bind) == 0) {
++        std::vector<Addr> seen;
++        for (const auto& s : STUN_SERVERS) {
++            ENetAddress server;
++            if (!Resolve(s[0], static_cast<u16>(std::stoi(s[1])), server)) {
++                continue;
++            }
++            for (int attempt = 0; attempt < 2; ++attempt) {
++                Addr a;
++                if (StunOnce(sock, server, a, 700)) {
++                    seen.push_back(a);
++                    break;
++                }
++            }
++            if (seen.size() >= 2) {
++                break;
++            }
++        }
++        if (!seen.empty()) {
++            result = seen.front();
++            if (seen.size() >= 2 && seen[0].port != seen[1].port && symmetric) {
++                *symmetric = true;
++            }
++            LOG_INFO(Network, "P2P: public address of local port {} = {}{}", local_port,
++                     seen.front().ToString(),
++                     seen.size() >= 2 && seen[0].port != seen[1].port ? " (symmetric NAT)" : "");
++        } else {
++            LOG_WARNING(Network, "P2P: no STUN answer for local port {}", local_port);
++        }
++    } else {
++        LOG_WARNING(Network, "P2P: could not bind UDP port {} for STUN", local_port);
++    }
++    enet_socket_destroy(sock);
++    enet_deinitialize();
++    return result;
++}
++
++u16 PickFreePort() {
++    std::random_device rd;
++    for (int i = 0; i < 50; ++i) {
++        const u16 port = static_cast<u16>(40000 + rd() % 20000);
++        ENetSocket sock = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
++        if (sock == ENET_SOCKET_NULL) {
++            continue;
++        }
++        ENetAddress bind{};
++        bind.host = ENET_HOST_ANY;
++        bind.port = port;
++        const bool ok = enet_socket_bind(sock, &bind) == 0;
++        enet_socket_destroy(sock);
++        if (ok) {
++            return port;
++        }
++    }
++    return 0;
++}
++
++std::vector<std::string> LocalIPv4s() {
++    std::vector<std::string> out;
++#ifdef _WIN32
++    ULONG size = 16 * 1024;
++    std::vector<u8> buffer(size);
++    auto* list = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
++    if (GetAdaptersAddresses(AF_INET,
++                             GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
++                                 GAA_FLAG_SKIP_DNS_SERVER,
++                             nullptr, list, &size) == ERROR_BUFFER_OVERFLOW) {
++        buffer.resize(size);
++        list = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
++        if (GetAdaptersAddresses(AF_INET,
++                                 GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
++                                     GAA_FLAG_SKIP_DNS_SERVER,
++                                 nullptr, list, &size) != NO_ERROR) {
++            return out;
++        }
++    }
++    for (auto* a = list; a; a = a->Next) {
++        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
++            continue;
++        }
++        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
++            if (u->Address.lpSockaddr->sa_family != AF_INET) {
++                continue;
++            }
++            const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
++            const std::string ip = IpToString(sin->sin_addr.s_addr);
++            if (ip.rfind("169.254.", 0) != 0) {
++                out.push_back(ip);
++            }
++        }
++    }
++#endif
++    return out;
++}
++
++void Puncher::AddTargets(const std::vector<Addr>& list, int duration_ms) {
++    std::scoped_lock lock{mutex};
++    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(duration_ms);
++    for (const auto& a : list) {
++        ENetAddress e{};
++        if (a.port == 0 || enet_address_set_host_ip(&e, a.ip.c_str()) != 0) {
++            continue;
++        }
++        bool found = false;
++        for (auto& t : targets) {
++            if (t.host == e.host && t.port == a.port) {
++                t.until = until;
++                found = true;
++            }
++        }
++        if (!found) {
++            targets.push_back({e.host, a.port, until});
++        }
++        LOG_INFO(Network, "P2P: punching towards {}", a.ToString());
++    }
++}
++
++void Puncher::SetKeepAlive(bool enabled) {
++    std::scoped_lock lock{mutex};
++    keep_alive = enabled;
++}
++
++void Puncher::Clear() {
++    std::scoped_lock lock{mutex};
++    targets.clear();
++    keep_alive = false;
++}
++
++void Puncher::Tick(std::uintptr_t socket_value) {
++    const auto sock = static_cast<ENetSocket>(socket_value);
++    const auto now = std::chrono::steady_clock::now();
++    std::scoped_lock lock{mutex};
++    if (!targets.empty() && now - last_punch >= std::chrono::milliseconds(100)) {
++        last_punch = now;
++        u8 byte = 0xFF; // 1 byte: too short for ENet, ignored by the other side
++        ENetBuffer buf{};
++        buf.data = &byte;
++        buf.dataLength = 1;
++        for (auto it = targets.begin(); it != targets.end();) {
++            if (now > it->until) {
++                it = targets.erase(it);
++                continue;
++            }
++            ENetAddress to{};
++            to.host = it->host;
++            to.port = it->port;
++            enet_socket_send(sock, &to, &buf, 1);
++            ++it;
++        }
++    }
++    if (keep_alive && now - last_keep_alive >= std::chrono::seconds(15)) {
++        last_keep_alive = now;
++        // A STUN request keeps our NAT mapping open; ENet ignores the answer (unknown peer id).
++        ENetAddress server;
++        if (Resolve(STUN_SERVERS[0][0], 19302, server)) {
++            u8 req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
++            ENetBuffer buf{};
++            buf.data = req;
++            buf.dataLength = sizeof(req);
++            enet_socket_send(sock, &server, &buf, 1);
++        }
++    }
++}
++
++} // namespace Network::P2P
